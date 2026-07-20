@@ -1,0 +1,1034 @@
+#!/usr/bin/env python3
+"""Fast, local TLS configuration checks with SSL-Labs-like grading.
+
+The script keeps the original reachability and certificate checks and uses
+`testssl.sh` as the local TLS scan engine. No SSL Labs API is used and no scan
+result is sent to a third party.
+
+Two scan modes are available:
+
+* rating: run only the checks required for the SSL-Labs-like grade
+* full:   run the complete testssl.sh default scan, including client simulation
+
+Successful hosts stay compact. Detailed findings are printed only for failed
+hosts unless --details all is selected.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+try:
+    from tabulate import tabulate
+except ImportError:
+    print("Please install tabulate: python3 -m pip install tabulate", file=sys.stderr)
+    raise SystemExit(2)
+
+
+GRADE_ORDER = {
+    "F": 0,
+    "T": 0,
+    "M": 0,
+    "E": 1,
+    "D": 2,
+    "C": 3,
+    "B": 4,
+    "A-": 5,
+    "A": 6,
+    "A+": 7,
+}
+
+SEVERITY_ORDER = {
+    "OK": 0,
+    "INFO": 1,
+    "LOW": 2,
+    "MEDIUM": 3,
+    "HIGH": 4,
+    "CRITICAL": 5,
+    # WARN means that the scanner could not reliably perform a check.
+    "WARN": 5,
+}
+
+DEFAULT_TESTSSL_PATHS = (
+    "/opt/testssl.sh/testssl.sh",
+    "/usr/local/lib/testssl.sh/testssl.sh",
+    "/usr/local/testssl.sh/testssl.sh",
+)
+
+
+@dataclass
+class LocalResult:
+    host: str
+    port: int
+    cname: str = "-"
+    ping: bool = False
+    dns: bool = False
+    addresses: list[str] = field(default_factory=list)
+    tcp: bool = False
+    verified: bool = False
+    date_valid: bool = False
+    issuer: str = "-"
+    common_name: str = "-"
+    sans: list[str] = field(default_factory=list)
+    not_before: str = "-"
+    not_after: str = "-"
+    days_left: int | None = None
+    tls_version: str = "-"
+    cipher: str = "-"
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Finding:
+    identifier: str
+    severity: str
+    text: str
+    section: str = ""
+    cve: str = ""
+    cwe: str = ""
+
+
+@dataclass
+class TestsslResult:
+    mode: str
+    grades: list[str] = field(default_factory=list)
+    worst_grade: str = "-"
+    findings: list[Finding] = field(default_factory=list)
+    grade_reasons: list[str] = field(default_factory=list)
+    grade_warnings: list[str] = field(default_factory=list)
+    scan_error: str | None = None
+    return_code: int | None = None
+    raw_report: Any = None
+
+    @property
+    def worst_severity(self) -> str:
+        if not self.findings:
+            return "-"
+        return max(
+            (finding.severity for finding in self.findings),
+            key=lambda value: SEVERITY_ORDER.get(value, -1),
+        )
+
+
+@dataclass
+class HostResult:
+    local: LocalResult
+    testssl: TestsslResult | None = None
+    failures: list[str] = field(default_factory=list)
+
+    @property
+    def passed(self) -> bool:
+        return not self.failures
+
+
+class ScanError(RuntimeError):
+    """Raised when the local testssl.sh scan cannot be completed."""
+
+
+def run_command(
+    command: list[str],
+    *,
+    timeout: int,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        input=input_text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=env,
+    )
+
+
+def ping_check(host: str, *, count: int = 1, timeout: int = 1) -> bool:
+    try:
+        result = run_command(
+            ["ping", "-c", str(count), "-W", str(timeout), host],
+            timeout=max(3, count * timeout + 2),
+        )
+        return result.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def resolve_cname(host: str, *, timeout: int = 3, max_depth: int = 10) -> str:
+    """Return the CNAME chain while preserving the original host for SNI."""
+    aliases: list[str] = []
+    current = host.rstrip(".")
+
+    for _ in range(max_depth):
+        try:
+            result = run_command(["dig", "+short", "CNAME", current], timeout=timeout)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return " -> ".join(aliases) if aliases else "-"
+
+        names = result.stdout.strip().splitlines()
+        if not names:
+            break
+
+        target = names[0].strip().rstrip(".")
+        if not target or target == current or target in aliases:
+            break
+
+        aliases.append(target)
+        current = target
+
+    return " -> ".join(aliases) if aliases else "-"
+
+
+def resolve_addresses(host: str, port: int) -> list[str]:
+    addresses: set[str] = set()
+    for family, _, _, _, sockaddr in socket.getaddrinfo(
+        host, port, type=socket.SOCK_STREAM
+    ):
+        if family in {socket.AF_INET, socket.AF_INET6}:
+            addresses.add(sockaddr[0])
+    return sorted(addresses)
+
+
+def tcp_check(host: str, port: int, *, timeout: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def fetch_pem_certificate(host: str, port: int, *, timeout: int) -> str:
+    command = [
+        "openssl",
+        "s_client",
+        "-connect",
+        f"{host}:{port}",
+        "-servername",
+        host,
+        "-showcerts",
+    ]
+    try:
+        result = run_command(command, timeout=timeout, input_text="\n")
+    except FileNotFoundError as exc:
+        raise RuntimeError("openssl is not installed") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("openssl s_client timed out") from exc
+
+    match = re.search(
+        r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----",
+        result.stdout,
+    )
+    if not match:
+        details = result.stderr.strip().splitlines()
+        suffix = f": {details[-1]}" if details else ""
+        raise RuntimeError(f"no certificate received{suffix}")
+    return match.group(0)
+
+
+def parse_openssl_time(value: str) -> datetime:
+    parsed = datetime.strptime(value, "%b %d %H:%M:%S %Y %Z")
+    return parsed.replace(tzinfo=timezone.utc)
+
+
+def format_date(value: datetime | None) -> str:
+    return value.strftime("%Y-%m-%d") if value else "-"
+
+
+def parse_certificate(pem: str, *, timeout: int = 5) -> dict[str, Any]:
+    command = [
+        "openssl",
+        "x509",
+        "-noout",
+        "-issuer",
+        "-subject",
+        "-dates",
+        "-ext",
+        "subjectAltName",
+    ]
+    try:
+        result = run_command(command, timeout=timeout, input_text=pem)
+    except FileNotFoundError as exc:
+        raise RuntimeError("openssl is not installed") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("openssl x509 timed out") from exc
+
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "openssl x509 failed")
+
+    issuer = "-"
+    common_name = "-"
+    not_before_dt: datetime | None = None
+    not_after_dt: datetime | None = None
+    sans: list[str] = []
+
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if line.startswith("issuer="):
+            issuer = line.split("=", 1)[1].strip()
+        elif line.startswith("subject="):
+            subject = line.split("=", 1)[1].strip()
+            match = re.search(r"(?:^|[,/])\s*CN\s*=\s*([^,/]+)", subject)
+            if not match:
+                match = re.search(r"CN\s*=\s*([^,/]+)", subject)
+            if match:
+                common_name = match.group(1).strip()
+        elif line.startswith("notBefore="):
+            not_before_dt = parse_openssl_time(line.split("=", 1)[1].strip())
+        elif line.startswith("notAfter="):
+            not_after_dt = parse_openssl_time(line.split("=", 1)[1].strip())
+        elif "DNS:" in stripped:
+            sans.extend(re.findall(r"DNS:([^,\s]+)", stripped))
+
+    now = datetime.now(timezone.utc)
+    days_left = None
+    if not_after_dt is not None:
+        days_left = int((not_after_dt - now).total_seconds() // 86400)
+
+    return {
+        "issuer": issuer,
+        "common_name": common_name,
+        "sans": sorted(set(sans)),
+        "not_before": format_date(not_before_dt),
+        "not_after": format_date(not_after_dt),
+        "not_before_dt": not_before_dt,
+        "not_after_dt": not_after_dt,
+        "days_left": days_left,
+    }
+
+
+def check_local(
+    host: str,
+    port: int,
+    *,
+    timeout: int,
+    do_ping: bool,
+) -> LocalResult:
+    result = LocalResult(host=host, port=port)
+    result.cname = resolve_cname(host)
+    result.ping = ping_check(host) if do_ping else False
+
+    try:
+        result.addresses = resolve_addresses(host, port)
+        result.dns = bool(result.addresses)
+    except socket.gaierror as exc:
+        result.errors.append(f"DNS resolution failed: {exc}")
+        return result
+
+    result.tcp = tcp_check(host, port, timeout=timeout)
+    if not result.tcp:
+        result.errors.append(f"TCP connection to port {port} failed")
+        return result
+
+    try:
+        context = ssl.create_default_context()
+        with socket.create_connection((host, port), timeout=timeout) as raw_socket:
+            with context.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
+                result.verified = True
+                result.tls_version = tls_socket.version() or "-"
+                cipher = tls_socket.cipher()
+                result.cipher = cipher[0] if cipher else "-"
+    except ssl.SSLCertVerificationError as exc:
+        result.errors.append(f"certificate verification failed: {exc.verify_message}")
+    except (ssl.SSLError, OSError) as exc:
+        result.errors.append(f"TLS handshake failed: {exc}")
+
+    try:
+        pem = fetch_pem_certificate(host, port, timeout=max(10, timeout * 2))
+        certificate = parse_certificate(pem)
+        result.issuer = certificate["issuer"]
+        result.common_name = certificate["common_name"]
+        result.sans = certificate["sans"]
+        result.not_before = certificate["not_before"]
+        result.not_after = certificate["not_after"]
+        result.days_left = certificate["days_left"]
+
+        now = datetime.now(timezone.utc)
+        not_before_dt = certificate["not_before_dt"]
+        not_after_dt = certificate["not_after_dt"]
+        result.date_valid = bool(
+            not_before_dt
+            and not_after_dt
+            and not_before_dt <= now <= not_after_dt
+        )
+        if not result.date_valid:
+            result.errors.append("certificate is not currently valid")
+    except RuntimeError as exc:
+        result.errors.append(str(exc))
+
+    return result
+
+
+def find_testssl(explicit_path: str | None) -> str:
+    candidates: list[str] = []
+    if explicit_path:
+        candidates.append(explicit_path)
+
+    path_candidate = shutil.which("testssl.sh")
+    if path_candidate:
+        candidates.append(path_candidate)
+
+    candidates.extend(DEFAULT_TESTSSL_PATHS)
+
+    for candidate in candidates:
+        path = Path(candidate).expanduser()
+        if path.is_dir():
+            path = path / "testssl.sh"
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path.resolve())
+
+    raise ScanError(
+        "testssl.sh was not found; install it or pass --testssl /path/to/testssl.sh"
+    )
+
+
+def normalise_severity(value: Any) -> str:
+    severity = str(value or "INFO").strip().upper()
+    return severity if severity in SEVERITY_ORDER else "INFO"
+
+
+def normalise_text(value: Any) -> str:
+    if isinstance(value, str):
+        return re.sub(r"\s+", " ", value).strip()
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def collect_findings(
+    node: Any,
+    section: str = "",
+    identifier_hint: str = "",
+) -> list[Finding]:
+    """Recursively extract findings from flat and pretty testssl.sh JSON."""
+    findings: list[Finding] = []
+
+    if isinstance(node, dict):
+        identifier = node.get("id") or node.get("identifier") or identifier_hint
+        finding_text = node.get("finding")
+        severity = node.get("severity")
+
+        if identifier is not None and finding_text is not None and severity is not None:
+            findings.append(
+                Finding(
+                    identifier=normalise_text(identifier),
+                    severity=normalise_severity(severity),
+                    text=normalise_text(finding_text),
+                    section=section,
+                    cve=normalise_text(node.get("cve")),
+                    cwe=normalise_text(node.get("cwe")),
+                )
+            )
+
+        for key, value in node.items():
+            if key in {"id", "identifier", "severity", "finding", "cve", "cwe"}:
+                continue
+            next_section = section
+            if isinstance(value, (dict, list)) and key not in {
+                "scanResult",
+                "scan_results",
+                "results",
+                "findings",
+            }:
+                next_section = key
+            findings.extend(collect_findings(value, next_section, str(key)))
+
+    elif isinstance(node, list):
+        for item in node:
+            findings.extend(collect_findings(item, section, identifier_hint))
+
+    return findings
+
+
+def deduplicate_findings(findings: Iterable[Finding]) -> list[Finding]:
+    result: list[Finding] = []
+    seen: set[tuple[str, str, str]] = set()
+    for finding in findings:
+        key = (finding.identifier, finding.severity, finding.text)
+        if key not in seen:
+            seen.add(key)
+            result.append(finding)
+    return result
+
+
+def extract_testssl_result(report: Any, *, mode: str, return_code: int) -> TestsslResult:
+    findings = deduplicate_findings(collect_findings(report))
+
+    grades = [
+        finding.text
+        for finding in findings
+        if finding.identifier == "overall_grade" and finding.text in GRADE_ORDER
+    ]
+    worst_grade = (
+        min(grades, key=lambda grade: GRADE_ORDER.get(grade, -1)) if grades else "-"
+    )
+
+    grade_reasons = [
+        finding.text
+        for finding in findings
+        if finding.identifier.startswith("grade_cap_reason_")
+    ]
+    grade_warnings = [
+        finding.text
+        for finding in findings
+        if finding.identifier.startswith("grade_cap_warning_")
+    ]
+
+    return TestsslResult(
+        mode=mode,
+        grades=grades,
+        worst_grade=worst_grade,
+        findings=findings,
+        grade_reasons=list(dict.fromkeys(grade_reasons)),
+        grade_warnings=list(dict.fromkeys(grade_warnings)),
+        return_code=return_code,
+        raw_report=report,
+    )
+
+
+def testssl_supports_rating_only(testssl_path: str) -> bool:
+    """Return whether this testssl.sh version supports --rating-only."""
+    try:
+        result = run_command([testssl_path, "--help"], timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "--rating-only" in (result.stdout + result.stderr)
+
+
+def run_testssl(
+    host: str,
+    port: int,
+    *,
+    testssl_path: str,
+    mode: str,
+    timeout: int,
+    assume_http: bool,
+    one_address: bool,
+    keep_json_dir: Path | None,
+    rating_only_supported: bool,
+) -> TestsslResult:
+    with tempfile.TemporaryDirectory(prefix="check-tls-") as temp_dir:
+        report_path = Path(temp_dir) / "testssl.json"
+        command = [
+            testssl_path,
+            "--quiet",
+            "--color",
+            "0",
+            "--warnings",
+            "batch",
+            "--mapping",
+            "iana",
+            "--jsonfile-pretty",
+            str(report_path),
+            "--overwrite",
+        ]
+
+        effective_mode = mode
+        if mode == "rating" and rating_only_supported:
+            command.append("--rating-only")
+        elif mode == "rating":
+            # Stable testssl.sh 3.2 releases may not provide --rating-only.
+            # A full scan still produces the same rating, only more slowly.
+            effective_mode = "full-fallback"
+        if assume_http:
+            command.append("--assume-http")
+        if one_address:
+            command.extend(["--ip", "one"])
+
+        command.append(f"{host}:{port}")
+
+        env = os.environ.copy()
+        # Keep the scan local. In particular, do not retrieve CRLs, OCSP data,
+        # or the HSTS preload list from external services.
+        env["PHONE_OUT"] = "false"
+        env["COLOR"] = "0"
+        env["WARNINGS"] = "batch"
+
+        try:
+            process = run_command(command, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as exc:
+            return TestsslResult(
+                mode=effective_mode,
+                scan_error=f"testssl.sh timed out after {timeout} seconds",
+            )
+        except OSError as exc:
+            return TestsslResult(mode=effective_mode, scan_error=f"cannot run testssl.sh: {exc}")
+
+        if not report_path.exists():
+            stderr_tail = " | ".join(process.stderr.strip().splitlines()[-5:])
+            stdout_tail = " | ".join(process.stdout.strip().splitlines()[-5:])
+            detail = stderr_tail or stdout_tail or "no diagnostic output"
+            return TestsslResult(
+                mode=effective_mode,
+                return_code=process.returncode,
+                scan_error=(
+                    f"testssl.sh did not create a JSON report "
+                    f"(exit {process.returncode}): {detail}"
+                ),
+            )
+
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return TestsslResult(
+                mode=effective_mode,
+                return_code=process.returncode,
+                scan_error=f"cannot parse testssl.sh JSON report: {exc}",
+            )
+
+        if keep_json_dir is not None:
+            keep_json_dir.mkdir(parents=True, exist_ok=True)
+            destination = keep_json_dir / f"{host.replace(':', '_')}-{port}.json"
+            shutil.copy2(report_path, destination)
+
+        result = extract_testssl_result(
+            report,
+            mode=effective_mode,
+            return_code=process.returncode,
+        )
+
+        # testssl.sh uses non-zero exit codes for scanner/runtime problems.
+        # A security finding itself normally does not produce a non-zero exit.
+        if process.returncode != 0:
+            stderr_tail = " | ".join(process.stderr.strip().splitlines()[-5:])
+            result.scan_error = (
+                f"testssl.sh exited with code {process.returncode}"
+                + (f": {stderr_tail}" if stderr_tail else "")
+            )
+
+        if result.worst_grade == "-" and result.scan_error is None:
+            result.scan_error = "testssl.sh report contains no overall grade"
+
+        return result
+
+
+def grade_meets_minimum(grade: str, minimum: str) -> bool:
+    return GRADE_ORDER.get(grade, -1) >= GRADE_ORDER[minimum]
+
+
+def severity_at_least(severity: str, threshold: str) -> bool:
+    return SEVERITY_ORDER.get(severity, -1) >= SEVERITY_ORDER[threshold]
+
+
+def evaluate_host(local: LocalResult, scan: TestsslResult | None, args: argparse.Namespace) -> HostResult:
+    result = HostResult(local=local, testssl=scan)
+
+    if not local.dns:
+        result.failures.append("DNS resolution failed")
+    if not local.tcp:
+        result.failures.append(f"TCP port {local.port} is not reachable")
+    if not local.verified:
+        result.failures.append("certificate chain or hostname verification failed")
+    if not local.date_valid:
+        result.failures.append("certificate validity period check failed")
+    if local.days_left is not None and local.days_left < args.warn_days:
+        result.failures.append(
+            f"certificate expires in {local.days_left} days; threshold is {args.warn_days} days"
+        )
+
+    for error in local.errors:
+        if error not in result.failures:
+            result.failures.append(error)
+
+    if scan is not None:
+        if scan.scan_error:
+            result.failures.append(scan.scan_error)
+        elif not grade_meets_minimum(scan.worst_grade, args.min_grade):
+            result.failures.append(
+                f"TLS grade {scan.worst_grade} is below required grade {args.min_grade}"
+            )
+
+        significant = [
+            finding
+            for finding in scan.findings
+            if severity_at_least(finding.severity, args.fail_severity)
+            and finding.identifier != "overall_grade"
+        ]
+        if significant:
+            worst = max(
+                significant,
+                key=lambda finding: SEVERITY_ORDER.get(finding.severity, -1),
+            )
+            result.failures.append(
+                f"testssl.sh reports {worst.severity} findings"
+            )
+
+        scanner_warnings = [
+            finding for finding in scan.findings if finding.severity == "WARN"
+        ]
+        if scanner_warnings and not any("WARN" in item for item in result.failures):
+            result.failures.append("testssl.sh reports incomplete or unreliable checks")
+
+    return result
+
+
+def load_hostnames(positional: list[str], filename: str | None) -> list[str]:
+    hosts = list(positional)
+    if filename:
+        for line in Path(filename).read_text(encoding="utf-8").splitlines():
+            value = line.split("#", 1)[0].strip()
+            if value:
+                hosts.append(value)
+
+    normalised: list[str] = []
+    seen: set[str] = set()
+    for value in hosts:
+        host = value.strip().rstrip(".").lower()
+        if host and host not in seen:
+            seen.add(host)
+            normalised.append(host)
+    return normalised
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Check certificates and web-server TLS configuration locally, "
+            "with SSL-Labs-like grading from testssl.sh."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("hostnames", nargs="*", help="Hostnames to check")
+    parser.add_argument("-f", "--file", help="Read additional hostnames from a text file")
+    parser.add_argument("-p", "--port", type=int, default=443, help="TLS port")
+    parser.add_argument("--timeout", type=int, default=5, help="Local socket timeout in seconds")
+    parser.add_argument("--warn-days", type=int, default=30, help="Fail below this certificate lifetime")
+    parser.add_argument("--no-ping", action="store_true", help="Skip ICMP ping")
+
+    parser.add_argument(
+        "--tls-scan",
+        choices=("off", "rating", "full"),
+        default="rating",
+        help="Local TLS scan depth",
+    )
+    parser.add_argument(
+        "--testssl",
+        help="Path to testssl.sh; otherwise search PATH and common install locations",
+    )
+    parser.add_argument(
+        "--scan-timeout",
+        type=int,
+        default=600,
+        help="Maximum testssl.sh runtime per host in seconds",
+    )
+    parser.add_argument(
+        "--min-grade",
+        choices=tuple(GRADE_ORDER),
+        default="A",
+        help="Minimum accepted SSL-Labs-like grade",
+    )
+    parser.add_argument(
+        "--fail-severity",
+        choices=("MEDIUM", "HIGH", "CRITICAL"),
+        default="HIGH",
+        help="Fail independently of the grade at this finding severity",
+    )
+    parser.add_argument(
+        "--one-address",
+        action="store_true",
+        help="Scan one resolved address only; default is to scan all addresses",
+    )
+    parser.add_argument(
+        "--no-http",
+        action="store_true",
+        help="Do not force HTTP header checks, useful for non-HTTP TLS services",
+    )
+    parser.add_argument(
+        "--details",
+        choices=("errors", "all", "none"),
+        default="errors",
+        help="Detailed console output",
+    )
+    parser.add_argument(
+        "--detail-severity",
+        choices=("LOW", "MEDIUM", "HIGH", "CRITICAL"),
+        default="MEDIUM",
+        help="Lowest severity shown in detailed output",
+    )
+    parser.add_argument(
+        "--max-details",
+        type=int,
+        default=40,
+        help="Maximum number of findings printed per host",
+    )
+    parser.add_argument(
+        "--keep-testssl-json",
+        metavar="DIR",
+        help="Keep the original testssl.sh JSON report for each host",
+    )
+    parser.add_argument(
+        "--json",
+        metavar="FILE",
+        help="Write a combined machine-readable report",
+    )
+    parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="Print per-host progress to stderr",
+    )
+    return parser
+
+
+def validate_args(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    hosts: list[str],
+) -> str | None:
+    if not hosts:
+        parser.error("provide at least one hostname or use --file")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    if args.timeout < 1 or args.scan_timeout < 1:
+        parser.error("timeouts must be positive")
+    if args.max_details < 1:
+        parser.error("--max-details must be positive")
+
+    if args.tls_scan == "off":
+        return None
+
+    try:
+        return find_testssl(args.testssl)
+    except ScanError as exc:
+        parser.error(str(exc))
+        return None
+
+
+def status(value: bool) -> str:
+    return "OK" if value else "FAIL"
+
+
+def print_summary(results: list[HostResult], *, scan_enabled: bool, ping_enabled: bool) -> None:
+    headers = ["Host", "CNAME"]
+    if ping_enabled:
+        headers.append("Ping")
+    headers += ["DNS", "TCP", "Certificate", "Expires", "Days"]
+    if scan_enabled:
+        headers += ["TLS grade", "Worst finding"]
+    headers.append("Result")
+
+    rows: list[list[Any]] = []
+    for result in results:
+        local = result.local
+        row: list[Any] = [local.host, local.cname]
+        if ping_enabled:
+            row.append(status(local.ping))
+        row.extend(
+            [
+                status(local.dns),
+                status(local.tcp),
+                status(local.verified and local.date_valid),
+                local.not_after,
+                local.days_left if local.days_left is not None else "-",
+            ]
+        )
+        if scan_enabled:
+            scan = result.testssl
+            row.extend(
+                [
+                    "ERROR" if scan and scan.scan_error else (scan.worst_grade if scan else "-"),
+                    scan.worst_severity if scan else "-",
+                ]
+            )
+        row.append("OK" if result.passed else "FAIL")
+        rows.append(row)
+
+    print(tabulate(rows, headers=headers, tablefmt="simple_outline", stralign="left"))
+
+
+def finding_sort_key(finding: Finding) -> tuple[int, str, str]:
+    return (
+        -SEVERITY_ORDER.get(finding.severity, -1),
+        finding.section,
+        finding.identifier,
+    )
+
+
+def print_details(result: HostResult, args: argparse.Namespace, *, include_success: bool) -> None:
+    if result.passed and not include_success:
+        return
+
+    local = result.local
+    print(f"\n[{'PASS' if result.passed else 'FAIL'}] {local.host}")
+    print(f"  Addresses: {', '.join(local.addresses) if local.addresses else '-'}")
+    print(f"  Certificate: CN={local.common_name}; issuer={local.issuer}")
+    print(f"  Validity: {local.not_before} to {local.not_after}; days left={local.days_left}")
+    print(f"  Negotiated locally: {local.tls_version}; {local.cipher}")
+
+    if result.failures:
+        print("  Failures:")
+        for failure in dict.fromkeys(result.failures):
+            print(f"    - {failure}")
+
+    scan = result.testssl
+    if scan is None:
+        return
+
+    grades = ", ".join(scan.grades) if scan.grades else "-"
+    print(
+        f"  Local TLS scan: mode={scan.mode}; grades={grades}; "
+        f"worst={scan.worst_grade}; exit={scan.return_code}"
+    )
+
+    if scan.grade_reasons:
+        print("  Grade cap reasons:")
+        for reason in scan.grade_reasons:
+            print(f"    - {reason}")
+
+    if scan.grade_warnings:
+        print("  Grade warnings:")
+        for warning in scan.grade_warnings:
+            print(f"    - {warning}")
+
+    threshold = args.detail_severity
+    visible = [
+        finding
+        for finding in scan.findings
+        if severity_at_least(finding.severity, threshold)
+        and finding.identifier != "overall_grade"
+        and not finding.identifier.startswith("grade_cap_reason_")
+        and not finding.identifier.startswith("grade_cap_warning_")
+    ]
+    visible.sort(key=finding_sort_key)
+
+    if visible:
+        print(f"  Findings ({threshold} and higher):")
+        for finding in visible[: args.max_details]:
+            metadata = ", ".join(value for value in (finding.cve, finding.cwe) if value)
+            suffix = f" [{metadata}]" if metadata else ""
+            section = f"{finding.section}: " if finding.section else ""
+            print(
+                f"    - {finding.severity}: {section}{finding.identifier}: "
+                f"{finding.text}{suffix}"
+            )
+        if len(visible) > args.max_details:
+            print(f"    - ... {len(visible) - args.max_details} more findings omitted")
+
+
+def serialise_finding(finding: Finding) -> dict[str, str]:
+    return asdict(finding)
+
+
+def serialise_result(result: HostResult) -> dict[str, Any]:
+    scan_payload: dict[str, Any] | None = None
+    if result.testssl is not None:
+        scan_payload = {
+            "mode": result.testssl.mode,
+            "grades": result.testssl.grades,
+            "worst_grade": result.testssl.worst_grade,
+            "worst_severity": result.testssl.worst_severity,
+            "grade_reasons": result.testssl.grade_reasons,
+            "grade_warnings": result.testssl.grade_warnings,
+            "scan_error": result.testssl.scan_error,
+            "return_code": result.testssl.return_code,
+            "findings": [serialise_finding(item) for item in result.testssl.findings],
+            "raw_report": result.testssl.raw_report,
+        }
+
+    return {
+        "local": asdict(result.local),
+        "testssl": scan_payload,
+        "failures": result.failures,
+        "passed": result.passed,
+    }
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    hosts = load_hostnames(args.hostnames, args.file)
+    testssl_path = validate_args(parser, args, hosts)
+    rating_only_supported = bool(
+        testssl_path and testssl_supports_rating_only(testssl_path)
+    )
+    if (
+        args.progress
+        and args.tls_scan == "rating"
+        and testssl_path
+        and not rating_only_supported
+    ):
+        print(
+            "[testssl.sh] --rating-only is unavailable; using the full scan as fallback",
+            file=sys.stderr,
+        )
+
+    keep_json_dir = Path(args.keep_testssl_json) if args.keep_testssl_json else None
+    results: list[HostResult] = []
+
+    for host in hosts:
+        if args.progress:
+            print(f"[local] {host}:{args.port}", file=sys.stderr)
+        local = check_local(
+            host,
+            args.port,
+            timeout=args.timeout,
+            do_ping=not args.no_ping,
+        )
+
+        scan: TestsslResult | None = None
+        if args.tls_scan != "off" and local.dns and local.tcp:
+            if args.progress:
+                print(
+                    f"[testssl.sh:{args.tls_scan}] {host}:{args.port}",
+                    file=sys.stderr,
+                )
+            assert testssl_path is not None
+            scan = run_testssl(
+                host,
+                args.port,
+                testssl_path=testssl_path,
+                mode=args.tls_scan,
+                timeout=args.scan_timeout,
+                assume_http=not args.no_http,
+                one_address=args.one_address,
+                keep_json_dir=keep_json_dir,
+                rating_only_supported=rating_only_supported,
+            )
+
+        results.append(evaluate_host(local, scan, args))
+
+    print_summary(
+        results,
+        scan_enabled=args.tls_scan != "off",
+        ping_enabled=not args.no_ping,
+    )
+
+    if args.details != "none":
+        for result in results:
+            print_details(result, args, include_success=args.details == "all")
+
+    if args.json:
+        payload = {
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "scanner": {
+                "engine": "testssl.sh" if args.tls_scan != "off" else "local-only",
+                "testssl_path": testssl_path,
+                "mode": args.tls_scan,
+                "min_grade": args.min_grade,
+                "fail_severity": args.fail_severity,
+                "phone_out": False,
+            },
+            "results": [serialise_result(result) for result in results],
+        }
+        Path(args.json).write_text(
+            json.dumps(payload, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    return 0 if all(result.passed for result in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
