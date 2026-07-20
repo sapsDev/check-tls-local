@@ -5,6 +5,10 @@ The script keeps the original reachability and certificate checks and uses
 `testssl.sh` as the local TLS scan engine. No SSL Labs API is used and no scan
 result is sent to a third party.
 
+Unless --testssl is supplied, the script maintains a versioned checkout of the
+official testssl.sh 3.3dev branch in the user's cache. It checks for updates on
+every invocation, validates a new checkout, and activates it atomically.
+
 Two scan modes are available:
 
 * rating: run only the checks required for the SSL-Labs-like grade
@@ -26,10 +30,19 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+SCRIPT_VERSION = "2.1.0"
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Unix is the primary target.
+    fcntl = None
 
 try:
     from tabulate import tabulate
@@ -67,6 +80,10 @@ DEFAULT_TESTSSL_PATHS = (
     "/usr/local/lib/testssl.sh/testssl.sh",
     "/usr/local/testssl.sh/testssl.sh",
 )
+
+DEFAULT_TESTSSL_REPOSITORY = "https://github.com/testssl/testssl.sh.git"
+DEFAULT_TESTSSL_BRANCH = "3.3dev"
+TESTSSL_CACHE_KEEP_VERSIONS = 3
 
 
 @dataclass
@@ -132,6 +149,18 @@ class HostResult:
     @property
     def passed(self) -> bool:
         return not self.failures
+
+
+@dataclass
+class TestsslEngine:
+    path: str
+    source: str
+    version: str = "-"
+    commit: str = "-"
+    branch: str = "-"
+    repository: str = "-"
+    updated: bool = False
+    update_warning: str | None = None
 
 
 class ScanError(RuntimeError):
@@ -376,12 +405,11 @@ def find_testssl(explicit_path: str | None) -> str:
     candidates: list[str] = []
     if explicit_path:
         candidates.append(explicit_path)
-
-    path_candidate = shutil.which("testssl.sh")
-    if path_candidate:
-        candidates.append(path_candidate)
-
-    candidates.extend(DEFAULT_TESTSSL_PATHS)
+    else:
+        path_candidate = shutil.which("testssl.sh")
+        if path_candidate:
+            candidates.append(path_candidate)
+        candidates.extend(DEFAULT_TESTSSL_PATHS)
 
     for candidate in candidates:
         path = Path(candidate).expanduser()
@@ -390,9 +418,255 @@ def find_testssl(explicit_path: str | None) -> str:
         if path.is_file() and os.access(path, os.X_OK):
             return str(path.resolve())
 
-    raise ScanError(
-        "testssl.sh was not found; install it or pass --testssl /path/to/testssl.sh"
+    if explicit_path:
+        raise ScanError(f"testssl.sh was not found or executable: {explicit_path}")
+    raise ScanError("testssl.sh was not found")
+
+
+def default_testssl_cache_dir() -> Path:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+    return base / "check-tls" / "testssl.sh"
+
+
+@contextmanager
+def testssl_cache_lock(cache_dir: Path) -> Iterable[None]:
+    """Serialize updates so concurrent cron jobs cannot corrupt the cache."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / ".update.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def read_testssl_version(testssl_path: str) -> str:
+    try:
+        result = run_command([testssl_path, "--version"], timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return "-"
+
+    lines = [
+        normalise_text(line)
+        for line in (result.stdout + "\n" + result.stderr).splitlines()
+        if normalise_text(line)
+    ]
+    return lines[0] if lines else "-"
+
+
+def git_output(command: list[str], *, timeout: int = 60) -> str:
+    try:
+        result = run_command(command, timeout=timeout)
+    except FileNotFoundError as exc:
+        raise ScanError("git is required for automatic testssl.sh updates") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ScanError("git operation timed out") from exc
+
+    if result.returncode != 0:
+        detail = " | ".join(
+            (result.stderr.strip() or result.stdout.strip()).splitlines()[-5:]
+        )
+        raise ScanError(detail or f"git exited with code {result.returncode}")
+    return result.stdout.strip()
+
+
+def remote_branch_commit(repository: str, branch: str) -> str:
+    output = git_output(
+        ["git", "ls-remote", "--exit-code", repository, f"refs/heads/{branch}"],
+        timeout=45,
     )
+    first_line = output.splitlines()[0] if output else ""
+    commit = first_line.split()[0] if first_line else ""
+    if not re.fullmatch(r"[0-9a-fA-F]{40,64}", commit):
+        raise ScanError(f"cannot determine remote commit for branch {branch!r}")
+    return commit.lower()
+
+
+def cached_testssl_engine(cache_dir: Path, branch: str, repository: str) -> TestsslEngine | None:
+    current = cache_dir / "current"
+    script = current / "testssl.sh"
+    if not script.is_file() or not os.access(script, os.X_OK):
+        return None
+
+    try:
+        resolved_dir = current.resolve(strict=True)
+        commit = resolved_dir.name
+    except OSError:
+        commit = "-"
+
+    return TestsslEngine(
+        path=str(script.resolve()),
+        source="managed-cache",
+        version=read_testssl_version(str(script.resolve())),
+        commit=commit,
+        branch=branch,
+        repository=repository,
+    )
+
+
+def validate_testssl_checkout(checkout_dir: Path) -> tuple[str, str]:
+    script = checkout_dir / "testssl.sh"
+    if not script.is_file():
+        raise ScanError("downloaded testssl.sh checkout contains no testssl.sh")
+    script.chmod(script.stat().st_mode | 0o111)
+
+    commit = git_output(
+        ["git", "-C", str(checkout_dir), "rev-parse", "HEAD"],
+        timeout=15,
+    ).splitlines()[0]
+    if not re.fullmatch(r"[0-9a-fA-F]{40,64}", commit):
+        raise ScanError("downloaded testssl.sh checkout has no valid Git commit")
+
+    try:
+        probe = run_command([str(script), "--version"], timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ScanError(f"downloaded testssl.sh failed validation: {exc}") from exc
+    if probe.returncode != 0:
+        detail = " | ".join((probe.stderr or probe.stdout).strip().splitlines()[-5:])
+        raise ScanError(
+            "downloaded testssl.sh failed validation"
+            + (f": {detail}" if detail else "")
+        )
+
+    version = read_testssl_version(str(script))
+    return commit.lower(), version
+
+
+def activate_testssl_version(cache_dir: Path, version_dir: Path) -> None:
+    current = cache_dir / "current"
+    temporary_link = cache_dir / f".current-{os.getpid()}-{time.time_ns()}"
+    relative_target = os.path.relpath(version_dir, cache_dir)
+    os.symlink(relative_target, temporary_link)
+    os.replace(temporary_link, current)
+
+
+def cleanup_testssl_versions(cache_dir: Path, active_commit: str) -> None:
+    versions_dir = cache_dir / "versions"
+    if not versions_dir.is_dir():
+        return
+
+    candidates = [
+        path
+        for path in versions_dir.iterdir()
+        if path.is_dir() and not path.name.startswith(".")
+    ]
+    candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+
+    keep = {active_commit}
+    keep.update(path.name for path in candidates[:TESTSSL_CACHE_KEEP_VERSIONS])
+    for path in candidates:
+        if path.name not in keep:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def testssl_update_due(cache_dir: Path, policy: str, cached: TestsslEngine | None) -> bool:
+    if policy == "always":
+        return True
+    if policy == "never":
+        return False
+    if cached is None:
+        return True
+
+    last_check = cache_dir / ".last-update-check"
+    try:
+        age = time.time() - last_check.stat().st_mtime
+    except OSError:
+        return True
+    return age >= 24 * 60 * 60
+
+
+def provision_testssl(
+    *,
+    explicit_path: str | None,
+    cache_dir: Path,
+    repository: str,
+    branch: str,
+    update_policy: str,
+    require_update: bool,
+) -> TestsslEngine:
+    """Return an explicit scanner or atomically maintain an official checkout."""
+    if explicit_path:
+        path = find_testssl(explicit_path)
+        return TestsslEngine(
+            path=path,
+            source="explicit",
+            version=read_testssl_version(path),
+        )
+
+    with testssl_cache_lock(cache_dir):
+        cached = cached_testssl_engine(cache_dir, branch, repository)
+        if not testssl_update_due(cache_dir, update_policy, cached):
+            if cached is None:
+                raise ScanError(
+                    "no cached testssl.sh version is available and updates are disabled"
+                )
+            return cached
+
+        try:
+            remote_commit = remote_branch_commit(repository, branch)
+            (cache_dir / ".last-update-check").touch()
+
+            if cached is not None and cached.commit == remote_commit:
+                return cached
+
+            versions_dir = cache_dir / "versions"
+            versions_dir.mkdir(parents=True, exist_ok=True)
+            destination = versions_dir / remote_commit
+
+            if destination.is_dir():
+                commit, version = validate_testssl_checkout(destination)
+            else:
+                temporary = versions_dir / (
+                    f".clone-{remote_commit[:12]}-{os.getpid()}-{time.time_ns()}"
+                )
+                try:
+                    git_output(
+                        [
+                            "git",
+                            "clone",
+                            "--quiet",
+                            "--depth",
+                            "1",
+                            "--single-branch",
+                            "--branch",
+                            branch,
+                            repository,
+                            str(temporary),
+                        ],
+                        timeout=180,
+                    )
+                    commit, version = validate_testssl_checkout(temporary)
+                    destination = versions_dir / commit
+                    if destination.exists():
+                        shutil.rmtree(temporary, ignore_errors=True)
+                    else:
+                        os.replace(temporary, destination)
+                finally:
+                    if temporary.exists():
+                        shutil.rmtree(temporary, ignore_errors=True)
+
+            activate_testssl_version(cache_dir, destination)
+            cleanup_testssl_versions(cache_dir, commit)
+            return TestsslEngine(
+                path=str((destination / "testssl.sh").resolve()),
+                source="managed-download",
+                version=version,
+                commit=commit,
+                branch=branch,
+                repository=repository,
+                updated=cached is None or cached.commit != commit,
+            )
+        except ScanError as exc:
+            if cached is None or require_update:
+                raise
+            cached.update_warning = (
+                f"testssl.sh update failed; using cached commit {cached.commit}: {exc}"
+            )
+            return cached
 
 
 def normalise_severity(value: Any) -> str:
@@ -701,6 +975,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {SCRIPT_VERSION}",
+    )
+    parser.add_argument(
+        "--prepare-testssl",
+        action="store_true",
+        help="Download/update testssl.sh, print the active version, and exit",
+    )
     parser.add_argument("hostnames", nargs="*", help="Hostnames to check")
     parser.add_argument("-f", "--file", help="Read additional hostnames from a text file")
     parser.add_argument("-p", "--port", type=int, default=443, help="TLS port")
@@ -716,7 +1000,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--testssl",
-        help="Path to testssl.sh; otherwise search PATH and common install locations",
+        help=(
+            "Use this testssl.sh executable and disable managed downloads; "
+            "by default an official checkout is maintained in the user cache"
+        ),
+    )
+    parser.add_argument(
+        "--testssl-update",
+        choices=("always", "daily", "never"),
+        default="always",
+        help="How often to check the official repository for a newer testssl.sh",
+    )
+    parser.add_argument(
+        "--testssl-branch",
+        default=DEFAULT_TESTSSL_BRANCH,
+        help="Official Git branch used by the managed testssl.sh checkout",
+    )
+    parser.add_argument(
+        "--testssl-repository",
+        default=DEFAULT_TESTSSL_REPOSITORY,
+        help="Git repository used for the managed testssl.sh checkout",
+    )
+    parser.add_argument(
+        "--testssl-cache-dir",
+        default=str(default_testssl_cache_dir()),
+        help="Versioned cache directory for managed testssl.sh checkouts",
+    )
+    parser.add_argument(
+        "--require-testssl-update",
+        action="store_true",
+        help=(
+            "Fail instead of using the cached scanner when the remote update "
+            "check or download fails"
+        ),
     )
     parser.add_argument(
         "--scan-timeout",
@@ -786,9 +1102,9 @@ def validate_args(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
     hosts: list[str],
-) -> str | None:
-    if not hosts:
-        parser.error("provide at least one hostname or use --file")
+) -> TestsslEngine | None:
+    if not hosts and not args.prepare_testssl:
+        parser.error("provide at least one hostname, use --file, or use --prepare-testssl")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     if args.timeout < 1 or args.scan_timeout < 1:
@@ -800,7 +1116,14 @@ def validate_args(
         return None
 
     try:
-        return find_testssl(args.testssl)
+        return provision_testssl(
+            explicit_path=args.testssl,
+            cache_dir=Path(args.testssl_cache_dir).expanduser(),
+            repository=args.testssl_repository,
+            branch=args.testssl_branch,
+            update_policy=args.testssl_update,
+            require_update=args.require_testssl_update,
+        )
     except ScanError as exc:
         parser.error(str(exc))
         return None
@@ -949,7 +1272,42 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     hosts = load_hostnames(args.hostnames, args.file)
-    testssl_path = validate_args(parser, args, hosts)
+    testssl_engine = validate_args(parser, args, hosts)
+    testssl_path = testssl_engine.path if testssl_engine else None
+
+    if args.prepare_testssl:
+        if testssl_engine is None:
+            parser.error("--prepare-testssl requires TLS scanning to be enabled")
+        commit = (
+            testssl_engine.commit[:12]
+            if testssl_engine.commit not in {"", "-"}
+            else "-"
+        )
+        state = "updated" if testssl_engine.updated else "current"
+        print(f"testssl.sh status:  {state}")
+        print(f"testssl.sh version: {testssl_engine.version}")
+        print(f"testssl.sh branch:  {testssl_engine.branch}")
+        print(f"testssl.sh commit:  {commit}")
+        print(f"testssl.sh path:    {testssl_engine.path}")
+        if testssl_engine.update_warning:
+            print(f"warning: {testssl_engine.update_warning}", file=sys.stderr)
+        return 0
+
+    if testssl_engine and testssl_engine.update_warning:
+        print(f"[testssl.sh] WARNING: {testssl_engine.update_warning}", file=sys.stderr)
+    elif args.progress and testssl_engine:
+        commit = (
+            testssl_engine.commit[:12]
+            if testssl_engine.commit not in {"", "-"}
+            else "-"
+        )
+        state = "updated" if testssl_engine.updated else "current"
+        print(
+            f"[testssl.sh] {state}: {testssl_engine.version}; "
+            f"branch={testssl_engine.branch}; commit={commit}",
+            file=sys.stderr,
+        )
+
     rating_only_supported = bool(
         testssl_path and testssl_supports_rating_only(testssl_path)
     )
@@ -1015,6 +1373,16 @@ def main() -> int:
             "scanner": {
                 "engine": "testssl.sh" if args.tls_scan != "off" else "local-only",
                 "testssl_path": testssl_path,
+                "testssl_source": testssl_engine.source if testssl_engine else None,
+                "testssl_version": testssl_engine.version if testssl_engine else None,
+                "testssl_commit": testssl_engine.commit if testssl_engine else None,
+                "testssl_branch": testssl_engine.branch if testssl_engine else None,
+                "testssl_repository": testssl_engine.repository if testssl_engine else None,
+                "testssl_updated": testssl_engine.updated if testssl_engine else False,
+                "testssl_update_warning": (
+                    testssl_engine.update_warning if testssl_engine else None
+                ),
+                "testssl_update_policy": args.testssl_update,
                 "mode": args.tls_scan,
                 "min_grade": args.min_grade,
                 "fail_severity": args.fail_severity,
