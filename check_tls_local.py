@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCRIPT_VERSION = "2.1.0"
+SCRIPT_VERSION = "2.2.0"
 
 try:
     import fcntl
@@ -64,16 +64,18 @@ GRADE_ORDER = {
     "A+": 7,
 }
 
-SEVERITY_ORDER = {
+SECURITY_SEVERITY_ORDER = {
     "OK": 0,
     "INFO": 1,
     "LOW": 2,
     "MEDIUM": 3,
     "HIGH": 4,
     "CRITICAL": 5,
-    # WARN means that the scanner could not reliably perform a check.
-    "WARN": 5,
 }
+
+# testssl.sh uses WARN for scanner diagnostics. It is deliberately not part
+# of the security-severity scale and must not be compared with HIGH/CRITICAL.
+KNOWN_SEVERITIES = set(SECURITY_SEVERITY_ORDER) | {"WARN"}
 
 DEFAULT_TESTSSL_PATHS = (
     "/opt/testssl.sh/testssl.sh",
@@ -105,6 +107,7 @@ class LocalResult:
     days_left: int | None = None
     tls_version: str = "-"
     cipher: str = "-"
+    http_detected: bool | None = None
     errors: list[str] = field(default_factory=list)
 
 
@@ -131,12 +134,39 @@ class TestsslResult:
     raw_report: Any = None
 
     @property
+    def security_findings(self) -> list[Finding]:
+        return [
+            finding
+            for finding in self.findings
+            if is_actionable_security_finding(finding)
+        ]
+
+    @property
+    def scanner_warnings(self) -> list[Finding]:
+        return [
+            finding
+            for finding in self.findings
+            if finding.severity == "WARN"
+            and not is_benign_scanner_warning(finding)
+        ]
+
+    @property
+    def ignored_scanner_warnings(self) -> list[Finding]:
+        return [
+            finding
+            for finding in self.findings
+            if finding.severity == "WARN"
+            and is_benign_scanner_warning(finding)
+        ]
+
+    @property
     def worst_severity(self) -> str:
-        if not self.findings:
+        findings = self.security_findings
+        if not findings:
             return "-"
         return max(
-            (finding.severity for finding in self.findings),
-            key=lambda value: SEVERITY_ORDER.get(value, -1),
+            (finding.severity for finding in findings),
+            key=lambda value: SECURITY_SEVERITY_ORDER.get(value, -1),
         )
 
 
@@ -237,6 +267,32 @@ def tcp_check(host: str, port: int, *, timeout: int) -> bool:
         with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
+        return False
+
+
+def detect_http_service(host: str, port: int, *, timeout: int) -> bool:
+    """Return True when the TLS service answers with an HTTP/1.x status line.
+
+    The probe forces ALPN http/1.1 and reads only the beginning of the reply.
+    This avoids forcing HTTP checks on TURN and other generic TLS services
+    which happen to listen on port 443.
+    """
+    try:
+        context = ssl.create_default_context()
+        context.set_alpn_protocols(["http/1.1"])
+        with socket.create_connection((host, port), timeout=timeout) as raw_socket:
+            with context.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
+                tls_socket.settimeout(timeout)
+                request = (
+                    f"HEAD / HTTP/1.1\r\n"
+                    f"Host: {host}\r\n"
+                    "User-Agent: check_tls_local/2.2\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                tls_socket.sendall(request.encode("ascii"))
+                response = tls_socket.recv(512)
+        return response.startswith(b"HTTP/")
+    except (ssl.SSLError, OSError, UnicodeError):
         return False
 
 
@@ -397,6 +453,13 @@ def check_local(
             result.errors.append("certificate is not currently valid")
     except RuntimeError as exc:
         result.errors.append(str(exc))
+
+    if result.verified:
+        result.http_detected = detect_http_service(
+            host,
+            port,
+            timeout=max(2, timeout),
+        )
 
     return result
 
@@ -671,7 +734,37 @@ def provision_testssl(
 
 def normalise_severity(value: Any) -> str:
     severity = str(value or "INFO").strip().upper()
-    return severity if severity in SEVERITY_ORDER else "INFO"
+    return severity if severity in KNOWN_SEVERITIES else "INFO"
+
+
+def is_benign_scanner_warning(finding: Finding) -> bool:
+    """Ignore diagnostics which do not reduce normal HTTPS scan coverage."""
+    identifier = finding.identifier.lower()
+    text = finding.text.lower()
+    return (
+        identifier == "engine_problem"
+        and "gost" in text
+        and "engine" in text
+    )
+
+
+def is_placeholder_finding(finding: Finding) -> bool:
+    """Filter section placeholders emitted by pretty JSON."""
+    return (
+        finding.identifier.lower() == "security_headers"
+        and finding.text.strip() in {"", "-", "--"}
+    )
+
+
+def is_actionable_security_finding(finding: Finding) -> bool:
+    return (
+        finding.severity in SECURITY_SEVERITY_ORDER
+        and finding.severity not in {"OK", "INFO"}
+        and not is_placeholder_finding(finding)
+        and finding.identifier != "overall_grade"
+        and not finding.identifier.startswith("grade_cap_reason_")
+        and not finding.identifier.startswith("grade_cap_warning_")
+    )
 
 
 def normalise_text(value: Any) -> str:
@@ -894,7 +987,12 @@ def grade_meets_minimum(grade: str, minimum: str) -> bool:
 
 
 def severity_at_least(severity: str, threshold: str) -> bool:
-    return SEVERITY_ORDER.get(severity, -1) >= SEVERITY_ORDER[threshold]
+    if severity not in SECURITY_SEVERITY_ORDER:
+        return False
+    return (
+        SECURITY_SEVERITY_ORDER[severity]
+        >= SECURITY_SEVERITY_ORDER[threshold]
+    )
 
 
 def evaluate_host(local: LocalResult, scan: TestsslResult | None, args: argparse.Namespace) -> HostResult:
@@ -927,24 +1025,24 @@ def evaluate_host(local: LocalResult, scan: TestsslResult | None, args: argparse
 
         significant = [
             finding
-            for finding in scan.findings
+            for finding in scan.security_findings
             if severity_at_least(finding.severity, args.fail_severity)
-            and finding.identifier != "overall_grade"
         ]
         if significant:
             worst = max(
                 significant,
-                key=lambda finding: SEVERITY_ORDER.get(finding.severity, -1),
+                key=lambda finding: SECURITY_SEVERITY_ORDER.get(
+                    finding.severity, -1
+                ),
             )
             result.failures.append(
                 f"testssl.sh reports {worst.severity} findings"
             )
 
-        scanner_warnings = [
-            finding for finding in scan.findings if finding.severity == "WARN"
-        ]
-        if scanner_warnings and not any("WARN" in item for item in result.failures):
-            result.failures.append("testssl.sh reports incomplete or unreliable checks")
+        if args.fail_on_scan_warning and scan.scanner_warnings:
+            result.failures.append(
+                "testssl.sh reports incomplete or unreliable checks"
+            )
 
     return result
 
@@ -1058,9 +1156,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Scan one resolved address only; default is to scan all addresses",
     )
     parser.add_argument(
+        "--http-mode",
+        choices=("auto", "yes", "no"),
+        default="auto",
+        help=(
+            "HTTP handling: detect it per host, force HTTP header checks, "
+            "or treat every target as a generic TLS service"
+        ),
+    )
+    parser.add_argument(
         "--no-http",
         action="store_true",
-        help="Do not force HTTP header checks, useful for non-HTTP TLS services",
+        help="Deprecated alias for --http-mode no",
+    )
+    parser.add_argument(
+        "--fail-on-scan-warning",
+        action="store_true",
+        help=(
+            "Treat non-benign testssl.sh WARN diagnostics as failures even "
+            "when testssl.sh exits successfully"
+        ),
     )
     parser.add_argument(
         "--details",
@@ -1111,6 +1226,10 @@ def validate_args(
         parser.error("timeouts must be positive")
     if args.max_details < 1:
         parser.error("--max-details must be positive")
+    if args.no_http:
+        if args.http_mode != "auto":
+            parser.error("--no-http cannot be combined with --http-mode")
+        args.http_mode = "no"
 
     if args.tls_scan == "off":
         return None
@@ -1173,7 +1292,7 @@ def print_summary(results: list[HostResult], *, scan_enabled: bool, ping_enabled
 
 def finding_sort_key(finding: Finding) -> tuple[int, str, str]:
     return (
-        -SEVERITY_ORDER.get(finding.severity, -1),
+        -SECURITY_SEVERITY_ORDER.get(finding.severity, -1),
         finding.section,
         finding.identifier,
     )
@@ -1188,7 +1307,15 @@ def print_details(result: HostResult, args: argparse.Namespace, *, include_succe
     print(f"  Addresses: {', '.join(local.addresses) if local.addresses else '-'}")
     print(f"  Certificate: CN={local.common_name}; issuer={local.issuer}")
     print(f"  Validity: {local.not_before} to {local.not_after}; days left={local.days_left}")
+    service = (
+        "HTTP over TLS"
+        if local.http_detected is True
+        else "generic TLS"
+        if local.http_detected is False
+        else "-"
+    )
     print(f"  Negotiated locally: {local.tls_version}; {local.cipher}")
+    print(f"  Detected service: {service}")
 
     if result.failures:
         print("  Failures:")
@@ -1218,11 +1345,8 @@ def print_details(result: HostResult, args: argparse.Namespace, *, include_succe
     threshold = args.detail_severity
     visible = [
         finding
-        for finding in scan.findings
+        for finding in scan.security_findings
         if severity_at_least(finding.severity, threshold)
-        and finding.identifier != "overall_grade"
-        and not finding.identifier.startswith("grade_cap_reason_")
-        and not finding.identifier.startswith("grade_cap_warning_")
     ]
     visible.sort(key=finding_sort_key)
 
@@ -1240,6 +1364,20 @@ def print_details(result: HostResult, args: argparse.Namespace, *, include_succe
             print(f"    - ... {len(visible) - args.max_details} more findings omitted")
 
 
+    if scan.scanner_warnings:
+        print("  Scanner diagnostics:")
+        for finding in scan.scanner_warnings[: args.max_details]:
+            section = f"{finding.section}: " if finding.section else ""
+            print(
+                f"    - {section}{finding.identifier}: {finding.text}"
+            )
+        if len(scan.scanner_warnings) > args.max_details:
+            print(
+                f"    - ... {len(scan.scanner_warnings) - args.max_details} "
+                "more diagnostics omitted"
+            )
+
+
 def serialise_finding(finding: Finding) -> dict[str, str]:
     return asdict(finding)
 
@@ -1252,6 +1390,14 @@ def serialise_result(result: HostResult) -> dict[str, Any]:
             "grades": result.testssl.grades,
             "worst_grade": result.testssl.worst_grade,
             "worst_severity": result.testssl.worst_severity,
+            "scanner_warnings": [
+                serialise_finding(item)
+                for item in result.testssl.scanner_warnings
+            ],
+            "ignored_scanner_warnings": [
+                serialise_finding(item)
+                for item in result.testssl.ignored_scanner_warnings
+            ],
             "grade_reasons": result.testssl.grade_reasons,
             "grade_warnings": result.testssl.grade_warnings,
             "scan_error": result.testssl.scan_error,
@@ -1343,13 +1489,27 @@ def main() -> int:
                     file=sys.stderr,
                 )
             assert testssl_path is not None
+            if args.http_mode == "yes":
+                assume_http = True
+            elif args.http_mode == "no":
+                assume_http = False
+            else:
+                assume_http = local.http_detected is True
+
+            if args.progress:
+                detected = "HTTP" if assume_http else "generic TLS"
+                print(
+                    f"[service] {host}:{args.port}: {detected}",
+                    file=sys.stderr,
+                )
+
             scan = run_testssl(
                 host,
                 args.port,
                 testssl_path=testssl_path,
                 mode=args.tls_scan,
                 timeout=args.scan_timeout,
-                assume_http=not args.no_http,
+                assume_http=assume_http,
                 one_address=args.one_address,
                 keep_json_dir=keep_json_dir,
                 rating_only_supported=rating_only_supported,
@@ -1386,6 +1546,8 @@ def main() -> int:
                 "mode": args.tls_scan,
                 "min_grade": args.min_grade,
                 "fail_severity": args.fail_severity,
+                "fail_on_scan_warning": args.fail_on_scan_warning,
+                "http_mode": args.http_mode,
                 "phone_out": False,
             },
             "results": [serialise_result(result) for result in results],
