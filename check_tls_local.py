@@ -5,6 +5,11 @@ The script keeps the original reachability and certificate checks and uses
 `testssl.sh` as the local TLS scan engine. No SSL Labs API is used and no scan
 result is sent to a third party.
 
+By default, the leaf certificate is also checked against the issuing CA's
+signed CRL and/or a signed OCSP response. CRL retrieval does not disclose the
+checked certificate; a direct OCSP request necessarily discloses its issuer
+and serial number to the CA. Use --revocation off to disable these requests.
+
 Unless --testssl is supplied, the script maintains a versioned checkout of the
 official testssl.sh 3.3dev branch in the user's cache. It checks for updates on
 every invocation, validates a new checkout, and activates it atomically.
@@ -14,8 +19,9 @@ Two scan modes are available:
 * rating: run only the checks required for the SSL-Labs-like grade
 * full:   run the complete testssl.sh default scan, including client simulation
 
-Successful hosts stay compact. Detailed findings are printed only for failed
-hosts unless --details all is selected.
+Successful hosts with a conclusive revocation result stay compact. Detailed
+findings and inconclusive revocation warnings are printed unless --details none
+is selected.
 """
 
 from __future__ import annotations
@@ -31,13 +37,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCRIPT_VERSION = "2.2.0"
+SCRIPT_VERSION = "2.3.0"
+DEFAULT_USER_AGENT = f"check_tls_local/{SCRIPT_VERSION}"
 
 try:
     import fcntl
@@ -86,6 +96,41 @@ DEFAULT_TESTSSL_PATHS = (
 DEFAULT_TESTSSL_REPOSITORY = "https://github.com/testssl/testssl.sh.git"
 DEFAULT_TESTSSL_BRANCH = "3.3dev"
 TESTSSL_CACHE_KEEP_VERSIONS = 3
+REVOCATION_CACHE_MAX_BYTES = 128 * 1024 * 1024
+
+REVOCATION_GOOD = "GOOD"
+REVOCATION_REVOKED = "REVOKED"
+REVOCATION_UNKNOWN = "UNKNOWN"
+REVOCATION_UNAVAILABLE = "UNAVAILABLE"
+REVOCATION_NOT_PROVIDED = "NOT_PROVIDED"
+REVOCATION_OFF = "OFF"
+
+
+@dataclass
+class RevocationResult:
+    status: str = REVOCATION_OFF
+    sources: list[str] = field(default_factory=list)
+    details: list[str] = field(default_factory=list)
+    revocation_time: str | None = None
+    revocation_reason: str | None = None
+
+
+@dataclass
+class RevocationCache:
+    """Bound memory use while reusing CA certificates and CRLs in batch runs."""
+
+    payloads: dict[str, bytes] = field(default_factory=dict)
+    total_bytes: int = 0
+    max_bytes: int = REVOCATION_CACHE_MAX_BYTES
+
+    def get(self, url: str) -> bytes | None:
+        return self.payloads.get(url)
+
+    def put(self, url: str, payload: bytes) -> None:
+        if url in self.payloads or self.total_bytes + len(payload) > self.max_bytes:
+            return
+        self.payloads[url] = payload
+        self.total_bytes += len(payload)
 
 
 @dataclass
@@ -108,6 +153,7 @@ class LocalResult:
     tls_version: str = "-"
     cipher: str = "-"
     http_detected: bool | None = None
+    revocation: RevocationResult = field(default_factory=RevocationResult)
     errors: list[str] = field(default_factory=list)
 
 
@@ -175,6 +221,7 @@ class HostResult:
     local: LocalResult
     testssl: TestsslResult | None = None
     failures: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -286,7 +333,7 @@ def detect_http_service(host: str, port: int, *, timeout: int) -> bool:
                 request = (
                     f"HEAD / HTTP/1.1\r\n"
                     f"Host: {host}\r\n"
-                    "User-Agent: check_tls_local/2.2\r\n"
+                    f"User-Agent: {DEFAULT_USER_AGENT}\r\n"
                     "Connection: close\r\n\r\n"
                 )
                 tls_socket.sendall(request.encode("ascii"))
@@ -296,7 +343,7 @@ def detect_http_service(host: str, port: int, *, timeout: int) -> bool:
         return False
 
 
-def fetch_pem_certificate(host: str, port: int, *, timeout: int) -> str:
+def fetch_pem_certificates(host: str, port: int, *, timeout: int) -> list[str]:
     command = [
         "openssl",
         "s_client",
@@ -313,15 +360,15 @@ def fetch_pem_certificate(host: str, port: int, *, timeout: int) -> str:
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("openssl s_client timed out") from exc
 
-    match = re.search(
+    certificates = re.findall(
         r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----",
         result.stdout,
     )
-    if not match:
+    if not certificates:
         details = result.stderr.strip().splitlines()
         suffix = f": {details[-1]}" if details else ""
         raise RuntimeError(f"no certificate received{suffix}")
-    return match.group(0)
+    return certificates
 
 
 def parse_openssl_time(value: str) -> datetime:
@@ -395,14 +442,584 @@ def parse_certificate(pem: str, *, timeout: int = 5) -> dict[str, Any]:
     }
 
 
+def openssl_x509(
+    pem: str,
+    arguments: list[str],
+    *,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return run_command(
+            ["openssl", "x509", "-noout", *arguments],
+            timeout=timeout,
+            input_text=pem,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("openssl is not installed") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("openssl x509 timed out") from exc
+
+
+def unique_http_uris(values: Iterable[str]) -> list[str]:
+    uris: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        uri = value.strip()
+        scheme = urllib.parse.urlparse(uri).scheme.lower()
+        if scheme not in {"http", "https"} or uri in seen:
+            continue
+        seen.add(uri)
+        uris.append(uri)
+    return uris
+
+
+def extract_ocsp_uris(pem: str, *, timeout: int) -> list[str]:
+    result = openssl_x509(pem, ["-ocsp_uri"], timeout=timeout)
+    if result.returncode != 0:
+        return []
+    return unique_http_uris(result.stdout.splitlines())
+
+
+def extract_crl_uris(pem: str, *, timeout: int) -> list[str]:
+    result = openssl_x509(
+        pem,
+        ["-ext", "crlDistributionPoints"],
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        return []
+    return unique_http_uris(re.findall(r"URI:([^\s,]+)", result.stdout))
+
+
+def extract_ca_issuer_uris(pem: str, *, timeout: int) -> list[str]:
+    result = openssl_x509(
+        pem,
+        ["-ext", "authorityInfoAccess"],
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        return []
+    return unique_http_uris(
+        re.findall(r"CA Issuers\s*-\s*URI:([^\s,]+)", result.stdout)
+    )
+
+
+def download_url(
+    url: str,
+    *,
+    timeout: int,
+    max_bytes: int,
+    cache: RevocationCache,
+) -> bytes:
+    cached = cache.get(url)
+    if cached is not None:
+        return cached
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/pkix-cert, application/pkix-crl, */*",
+            "User-Agent": DEFAULT_USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            final_scheme = urllib.parse.urlparse(response.geturl()).scheme.lower()
+            if final_scheme not in {"http", "https"}:
+                raise RuntimeError(
+                    f"redirected to unsupported URI scheme {final_scheme!r}"
+                )
+
+            content_length = response.headers.get("Content-Length")
+            if content_length:
+                try:
+                    if int(content_length) > max_bytes:
+                        raise RuntimeError(
+                            "download is larger than "
+                            f"{max_bytes // (1024 * 1024)} MiB"
+                        )
+                except ValueError:
+                    pass
+
+            payload = response.read(max_bytes + 1)
+            if len(payload) > max_bytes:
+                raise RuntimeError(
+                    f"download exceeded {max_bytes // (1024 * 1024)} MiB"
+                )
+            cache.put(url, payload)
+            return payload
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"connection failed: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError("download timed out") from exc
+
+
+def write_x509_certificate(
+    payload: bytes,
+    output_path: Path,
+    *,
+    timeout: int,
+) -> bool:
+    raw_path = output_path.with_suffix(".download")
+    raw_path.write_bytes(payload)
+    inform_options = (
+        []
+        if payload.lstrip().startswith(b"-----BEGIN CERTIFICATE-----")
+        else ["-inform", "DER"]
+    )
+    try:
+        result = run_command(
+            [
+                "openssl",
+                "x509",
+                *inform_options,
+                "-in",
+                str(raw_path),
+                "-out",
+                str(output_path),
+            ],
+            timeout=timeout,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0
+
+
+def certificate_is_issued_by(
+    certificate_path: Path,
+    issuer_path: Path,
+    *,
+    timeout: int,
+) -> bool:
+    try:
+        result = run_command(
+            [
+                "openssl",
+                "verify",
+                "-no_check_time",
+                "-partial_chain",
+                "-trusted",
+                str(issuer_path),
+                str(certificate_path),
+            ],
+            timeout=timeout,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0
+
+
+def find_issuer_certificate(
+    pem_chain: list[str],
+    leaf_path: Path,
+    temp_path: Path,
+    *,
+    timeout: int,
+    max_download_bytes: int,
+    cache: RevocationCache,
+) -> tuple[Path | None, list[str]]:
+    details: list[str] = []
+
+    for index, pem in enumerate(pem_chain[1:], start=1):
+        candidate = temp_path / f"chain-{index}.pem"
+        candidate.write_text(pem, encoding="ascii")
+        if certificate_is_issued_by(leaf_path, candidate, timeout=timeout):
+            return candidate, details
+
+    for index, uri in enumerate(
+        extract_ca_issuer_uris(pem_chain[0], timeout=timeout),
+        start=1,
+    ):
+        candidate = temp_path / f"downloaded-issuer-{index}.pem"
+        try:
+            payload = download_url(
+                uri,
+                timeout=timeout,
+                max_bytes=max_download_bytes,
+                cache=cache,
+            )
+            if not write_x509_certificate(payload, candidate, timeout=timeout):
+                details.append(
+                    f"issuer {uri}: downloaded data is not an X.509 certificate"
+                )
+                continue
+            if certificate_is_issued_by(leaf_path, candidate, timeout=timeout):
+                return candidate, details
+            details.append(
+                f"issuer {uri}: certificate does not issue the server certificate"
+            )
+        except RuntimeError as exc:
+            details.append(f"issuer {uri}: {exc}")
+
+    return None, details
+
+
+def concise_command_error(result: subprocess.CompletedProcess[str]) -> str:
+    lines = [
+        line.strip()
+        for line in (result.stderr + "\n" + result.stdout).splitlines()
+        if line.strip()
+    ]
+    return lines[-1] if lines else f"OpenSSL exited with status {result.returncode}"
+
+
+def check_ocsp(
+    leaf_path: Path,
+    issuer_path: Path,
+    uri: str,
+    *,
+    timeout: int,
+) -> RevocationResult:
+    source = f"OCSP {uri}"
+    command = [
+        "openssl",
+        "ocsp",
+        "-issuer",
+        str(issuer_path),
+        "-cert",
+        str(leaf_path),
+        "-url",
+        uri,
+        "-CAfile",
+        str(issuer_path),
+        "-partial_chain",
+        "-no_nonce",
+        "-validity_period",
+        "300",
+        "-status_age",
+        "86400",
+        "-timeout",
+        str(timeout),
+    ]
+    try:
+        result = run_command(command, timeout=timeout + 5)
+    except FileNotFoundError:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=["openssl is not installed"],
+        )
+    except subprocess.TimeoutExpired:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=["OCSP query timed out"],
+        )
+    except OSError as exc:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=[f"OCSP query failed: {exc}"],
+        )
+
+    output = result.stdout + "\n" + result.stderr
+    verified = "response verify ok" in output.lower()
+    status_match = re.search(
+        r"(?mi)^[^:\r\n]+:\s*(good|revoked|unknown)\s*$",
+        output,
+    )
+    if not verified:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=[
+                "OCSP response could not be verified: "
+                f"{concise_command_error(result)}"
+            ],
+        )
+    if not status_match:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=[
+                "OCSP response contained no certificate status: "
+                f"{concise_command_error(result)}"
+            ],
+        )
+
+    status_text = status_match.group(1).lower()
+    if status_text == "good":
+        return RevocationResult(status=REVOCATION_GOOD, sources=[source])
+    if status_text == "unknown":
+        return RevocationResult(
+            status=REVOCATION_UNKNOWN,
+            sources=[source],
+            details=["the OCSP responder returned 'unknown'"],
+        )
+
+    time_match = re.search(r"(?mi)^\s*Revocation Time:\s*(.+?)\s*$", output)
+    reason_match = re.search(r"(?mi)^\s*Reason:\s*(.+?)\s*$", output)
+    return RevocationResult(
+        status=REVOCATION_REVOKED,
+        sources=[source],
+        details=["the issuing CA reports the certificate as revoked"],
+        revocation_time=time_match.group(1).strip() if time_match else None,
+        revocation_reason=reason_match.group(1).strip() if reason_match else None,
+    )
+
+
+def write_crl(payload: bytes, output_path: Path, *, timeout: int) -> bool:
+    raw_path = output_path.with_suffix(".download")
+    raw_path.write_bytes(payload)
+    inform_options = (
+        []
+        if payload.lstrip().startswith(b"-----BEGIN X509 CRL-----")
+        else ["-inform", "DER"]
+    )
+    try:
+        result = run_command(
+            [
+                "openssl",
+                "crl",
+                *inform_options,
+                "-in",
+                str(raw_path),
+                "-out",
+                str(output_path),
+            ],
+            timeout=timeout,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+    return result.returncode == 0
+
+
+def check_crl(
+    leaf_path: Path,
+    issuer_path: Path,
+    uri: str,
+    crl_path: Path,
+    *,
+    timeout: int,
+    max_download_bytes: int,
+    cache: RevocationCache,
+) -> RevocationResult:
+    source = f"CRL {uri}"
+    try:
+        payload = download_url(
+            uri,
+            timeout=timeout,
+            max_bytes=max_download_bytes,
+            cache=cache,
+        )
+    except RuntimeError as exc:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=[f"CRL download failed: {exc}"],
+        )
+
+    if not write_crl(payload, crl_path, timeout=timeout):
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=["downloaded data is not a supported DER/PEM CRL"],
+        )
+
+    command = [
+        "openssl",
+        "verify",
+        "-crl_check",
+        "-partial_chain",
+        "-trusted",
+        str(issuer_path),
+        "-CRLfile",
+        str(crl_path),
+        str(leaf_path),
+    ]
+    try:
+        result = run_command(command, timeout=timeout)
+    except FileNotFoundError:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=["openssl is not installed"],
+        )
+    except subprocess.TimeoutExpired:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=["CRL verification timed out"],
+        )
+    except OSError as exc:
+        return RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            sources=[source],
+            details=[f"CRL verification failed: {exc}"],
+        )
+
+    output = result.stdout + "\n" + result.stderr
+    if "certificate revoked" in output.lower():
+        return RevocationResult(
+            status=REVOCATION_REVOKED,
+            sources=[source],
+            details=[
+                "the certificate serial number is present in the CA's signed CRL"
+            ],
+        )
+    if result.returncode == 0:
+        return RevocationResult(status=REVOCATION_GOOD, sources=[source])
+    return RevocationResult(
+        status=REVOCATION_UNAVAILABLE,
+        sources=[source],
+        details=[
+            f"CRL could not be validated: {concise_command_error(result)}"
+        ],
+    )
+
+
+def combine_revocation_results(
+    observations: list[RevocationResult],
+) -> RevocationResult:
+    precedence = (
+        REVOCATION_REVOKED,
+        REVOCATION_GOOD,
+        REVOCATION_UNKNOWN,
+        REVOCATION_UNAVAILABLE,
+    )
+    status = next(
+        (
+            candidate
+            for candidate in precedence
+            if any(item.status == candidate for item in observations)
+        ),
+        REVOCATION_UNAVAILABLE,
+    )
+    selected = [item for item in observations if item.status == status]
+    all_details = [
+        detail
+        for item in observations
+        for detail in item.details
+    ]
+    return RevocationResult(
+        status=status,
+        sources=list(
+            dict.fromkeys(
+                source
+                for item in selected
+                for source in item.sources
+            )
+        ),
+        details=list(dict.fromkeys(all_details)),
+        revocation_time=next(
+            (item.revocation_time for item in selected if item.revocation_time),
+            None,
+        ),
+        revocation_reason=next(
+            (item.revocation_reason for item in selected if item.revocation_reason),
+            None,
+        ),
+    )
+
+
+def check_revocation(
+    pem_chain: list[str],
+    *,
+    timeout: int,
+    max_download_bytes: int,
+    cache: RevocationCache,
+) -> RevocationResult:
+    leaf = pem_chain[0]
+    crl_uris = extract_crl_uris(leaf, timeout=timeout)
+    ocsp_uris = extract_ocsp_uris(leaf, timeout=timeout)
+    if not crl_uris and not ocsp_uris:
+        return RevocationResult(
+            status=REVOCATION_NOT_PROVIDED,
+            details=[
+                "the certificate contains neither a supported HTTP(S) CRL "
+                "nor an OCSP URI"
+            ],
+        )
+
+    with tempfile.TemporaryDirectory(prefix="check-tls-revocation-") as directory:
+        temp_path = Path(directory)
+        leaf_path = temp_path / "leaf.pem"
+        leaf_path.write_text(leaf, encoding="ascii")
+        issuer_path, issuer_details = find_issuer_certificate(
+            pem_chain,
+            leaf_path,
+            temp_path,
+            timeout=timeout,
+            max_download_bytes=max_download_bytes,
+            cache=cache,
+        )
+        if issuer_path is None:
+            return RevocationResult(
+                status=REVOCATION_UNAVAILABLE,
+                details=[
+                    "the leaf certificate's issuer certificate could not be obtained",
+                    *issuer_details,
+                ],
+            )
+
+        observations: list[RevocationResult] = []
+        for index, uri in enumerate(crl_uris, start=1):
+            observation = check_crl(
+                leaf_path,
+                issuer_path,
+                uri,
+                temp_path / f"crl-{index}.pem",
+                timeout=timeout,
+                max_download_bytes=max_download_bytes,
+                cache=cache,
+            )
+            observations.append(observation)
+            if observation.status in {REVOCATION_GOOD, REVOCATION_REVOKED}:
+                break
+
+        if any(item.status == REVOCATION_REVOKED for item in observations):
+            combined = combine_revocation_results(observations)
+            combined.details = list(
+                dict.fromkeys([*issuer_details, *combined.details])
+            )
+            return combined
+
+        for uri in ocsp_uris:
+            observation = check_ocsp(
+                leaf_path,
+                issuer_path,
+                uri,
+                timeout=timeout,
+            )
+            observations.append(observation)
+            if observation.status in {
+                REVOCATION_GOOD,
+                REVOCATION_REVOKED,
+                REVOCATION_UNKNOWN,
+            }:
+                break
+
+        if not observations:
+            return RevocationResult(
+                status=REVOCATION_UNAVAILABLE,
+                details=["no supported revocation endpoint could be checked"],
+            )
+        combined = combine_revocation_results(observations)
+        combined.details = list(
+            dict.fromkeys([*issuer_details, *combined.details])
+        )
+        return combined
+
+
 def check_local(
     host: str,
     port: int,
     *,
     timeout: int,
     do_ping: bool,
+    revocation_mode: str,
+    revocation_timeout: int,
+    revocation_max_download_bytes: int,
+    revocation_cache: RevocationCache,
 ) -> LocalResult:
     result = LocalResult(host=host, port=port)
+    if revocation_mode != "off":
+        result.revocation = RevocationResult(
+            status=REVOCATION_UNAVAILABLE,
+            details=["the server certificate was not available for a revocation check"],
+        )
     result.cname = resolve_cname(host)
     result.ping = ping_check(host) if do_ping else False
 
@@ -432,8 +1049,12 @@ def check_local(
         result.errors.append(f"TLS handshake failed: {exc}")
 
     try:
-        pem = fetch_pem_certificate(host, port, timeout=max(10, timeout * 2))
-        certificate = parse_certificate(pem)
+        pem_chain = fetch_pem_certificates(
+            host,
+            port,
+            timeout=max(10, timeout * 2),
+        )
+        certificate = parse_certificate(pem_chain[0])
         result.issuer = certificate["issuer"]
         result.common_name = certificate["common_name"]
         result.sans = certificate["sans"]
@@ -451,6 +1072,14 @@ def check_local(
         )
         if not result.date_valid:
             result.errors.append("certificate is not currently valid")
+
+        if revocation_mode != "off":
+            result.revocation = check_revocation(
+                pem_chain,
+                timeout=revocation_timeout,
+                max_download_bytes=revocation_max_download_bytes,
+                cache=revocation_cache,
+            )
     except RuntimeError as exc:
         result.errors.append(str(exc))
 
@@ -1010,6 +1639,21 @@ def evaluate_host(local: LocalResult, scan: TestsslResult | None, args: argparse
         result.failures.append(
             f"certificate expires in {local.days_left} days; threshold is {args.warn_days} days"
         )
+    if local.revocation.status == REVOCATION_REVOKED:
+        result.failures.append("certificate has been revoked by its issuing CA")
+    elif args.revocation == "hard" and local.revocation.status != REVOCATION_GOOD:
+        result.failures.append(
+            "a good certificate revocation status could not be established "
+            f"(status: {local.revocation.status})"
+        )
+    elif args.revocation == "soft" and local.revocation.status not in {
+        REVOCATION_GOOD,
+        REVOCATION_OFF,
+    }:
+        result.warnings.append(
+            "certificate revocation status is not conclusive "
+            f"(status: {local.revocation.status})"
+        )
 
     for error in local.errors:
         if error not in result.failures:
@@ -1089,6 +1733,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=int, default=5, help="Local socket timeout in seconds")
     parser.add_argument("--warn-days", type=int, default=30, help="Fail below this certificate lifetime")
     parser.add_argument("--no-ping", action="store_true", help="Skip ICMP ping")
+    parser.add_argument(
+        "--revocation",
+        choices=("off", "soft", "hard"),
+        default="soft",
+        help=(
+            "CA revocation policy: off disables checks; soft fails only on a "
+            "confirmed revocation; hard also fails if GOOD cannot be established"
+        ),
+    )
+    parser.add_argument(
+        "--revocation-timeout",
+        type=int,
+        default=10,
+        help="Timeout per OCSP, CRL, or issuer retrieval in seconds",
+    )
+    parser.add_argument(
+        "--revocation-max-download-mib",
+        type=int,
+        default=32,
+        help="Maximum size of one downloaded issuer certificate or CRL",
+    )
 
     parser.add_argument(
         "--tls-scan",
@@ -1222,8 +1887,14 @@ def validate_args(
         parser.error("provide at least one hostname, use --file, or use --prepare-testssl")
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    if args.timeout < 1 or args.scan_timeout < 1:
+    if (
+        args.timeout < 1
+        or args.scan_timeout < 1
+        or args.revocation_timeout < 1
+    ):
         parser.error("timeouts must be positive")
+    if not 1 <= args.revocation_max_download_mib <= 256:
+        parser.error("--revocation-max-download-mib must be between 1 and 256")
     if args.max_details < 1:
         parser.error("--max-details must be positive")
     if args.no_http:
@@ -1252,11 +1923,19 @@ def status(value: bool) -> str:
     return "OK" if value else "FAIL"
 
 
-def print_summary(results: list[HostResult], *, scan_enabled: bool, ping_enabled: bool) -> None:
+def print_summary(
+    results: list[HostResult],
+    *,
+    scan_enabled: bool,
+    ping_enabled: bool,
+    revocation_enabled: bool,
+) -> None:
     headers = ["Host", "CNAME"]
     if ping_enabled:
         headers.append("Ping")
     headers += ["DNS", "TCP", "Certificate", "Expires", "Days"]
+    if revocation_enabled:
+        headers.append("Revocation")
     if scan_enabled:
         headers += ["TLS grade", "Worst finding"]
     headers.append("Result")
@@ -1276,6 +1955,8 @@ def print_summary(results: list[HostResult], *, scan_enabled: bool, ping_enabled
                 local.days_left if local.days_left is not None else "-",
             ]
         )
+        if revocation_enabled:
+            row.append(local.revocation.status)
         if scan_enabled:
             scan = result.testssl
             row.extend(
@@ -1299,7 +1980,7 @@ def finding_sort_key(finding: Finding) -> tuple[int, str, str]:
 
 
 def print_details(result: HostResult, args: argparse.Namespace, *, include_success: bool) -> None:
-    if result.passed and not include_success:
+    if result.passed and not result.warnings and not include_success:
         return
 
     local = result.local
@@ -1316,11 +1997,25 @@ def print_details(result: HostResult, args: argparse.Namespace, *, include_succe
     )
     print(f"  Negotiated locally: {local.tls_version}; {local.cipher}")
     print(f"  Detected service: {service}")
+    if local.revocation.status != REVOCATION_OFF:
+        sources = ", ".join(local.revocation.sources) or "-"
+        print(f"  Revocation: {local.revocation.status}; source={sources}")
+        if local.revocation.revocation_time:
+            print(f"    - Revocation time: {local.revocation.revocation_time}")
+        if local.revocation.revocation_reason:
+            print(f"    - Revocation reason: {local.revocation.revocation_reason}")
+        for detail in local.revocation.details:
+            print(f"    - {detail}")
 
     if result.failures:
         print("  Failures:")
         for failure in dict.fromkeys(result.failures):
             print(f"    - {failure}")
+
+    if result.warnings:
+        print("  Warnings:")
+        for warning in dict.fromkeys(result.warnings):
+            print(f"    - {warning}")
 
     scan = result.testssl
     if scan is None:
@@ -1410,6 +2105,7 @@ def serialise_result(result: HostResult) -> dict[str, Any]:
         "local": asdict(result.local),
         "testssl": scan_payload,
         "failures": result.failures,
+        "warnings": result.warnings,
         "passed": result.passed,
     }
 
@@ -1470,6 +2166,7 @@ def main() -> int:
 
     keep_json_dir = Path(args.keep_testssl_json) if args.keep_testssl_json else None
     results: list[HostResult] = []
+    revocation_cache = RevocationCache()
 
     for host in hosts:
         if args.progress:
@@ -1479,6 +2176,12 @@ def main() -> int:
             args.port,
             timeout=args.timeout,
             do_ping=not args.no_ping,
+            revocation_mode=args.revocation,
+            revocation_timeout=args.revocation_timeout,
+            revocation_max_download_bytes=(
+                args.revocation_max_download_mib * 1024 * 1024
+            ),
+            revocation_cache=revocation_cache,
         )
 
         scan: TestsslResult | None = None
@@ -1521,6 +2224,7 @@ def main() -> int:
         results,
         scan_enabled=args.tls_scan != "off",
         ping_enabled=not args.no_ping,
+        revocation_enabled=args.revocation != "off",
     )
 
     if args.details != "none":
@@ -1548,7 +2252,11 @@ def main() -> int:
                 "fail_severity": args.fail_severity,
                 "fail_on_scan_warning": args.fail_on_scan_warning,
                 "http_mode": args.http_mode,
-                "phone_out": False,
+                "revocation_policy": args.revocation,
+                "revocation_timeout": args.revocation_timeout,
+                "revocation_max_download_mib": args.revocation_max_download_mib,
+                "ca_revocation_network_access": args.revocation != "off",
+                "phone_out": args.revocation != "off",
             },
             "results": [serialise_result(result) for result in results],
         }
