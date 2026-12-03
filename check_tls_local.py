@@ -14,6 +14,11 @@ Unless --testssl is supplied, the script maintains a versioned checkout of the
 official testssl.sh 3.3dev branch in the user's cache. It checks for updates on
 every invocation, validates a new checkout, and activates it atomically.
 
+Version 2.4 adds active per-address PQC KEX capability checks for TLS and
+optional SSH. The default PQC policy requires a demonstrated ML-KEM handshake;
+--pqc report preserves legacy grading-only exit semantics. PQC authentication
+is reported separately and is not included in the KEX policy.
+
 Two scan modes are available:
 
 * rating: run only the checks required for the SSL-Labs-like grade
@@ -46,7 +51,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCRIPT_VERSION = "2.3.0"
+SCRIPT_VERSION = "2.4.0"
 DEFAULT_USER_AGENT = f"check_tls_local/{SCRIPT_VERSION}"
 
 try:
@@ -1875,6 +1880,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print per-host progress to stderr",
     )
+    parser.add_argument("--pqc", choices=("off", "report", "require"), default="require", help="PQC capability policy; require fails if no acceptable KEX is demonstrated")
+    parser.add_argument("--pqc-policy", choices=("nist", "hybrid"), default="nist", help="Require ML-KEM (nist) or also accept SNTRUP (hybrid)")
+    parser.add_argument("--ssh", action="store_true", help="Also scan SSH on the positional/file hosts")
+    parser.add_argument("--ssh-only", action="store_true", help="Only scan SSH, skip original TLS checks")
+    parser.add_argument("--ssh-host", action="append", default=[], help="Additional SSH hostname; repeatable")
+    parser.add_argument("--ssh-port", type=int, default=22)
+    parser.add_argument("--pqc-only", action="store_true", help="Skip original TLS checks; run just PQC TLS and requested SSH probes")
+    parser.add_argument("--pqc-timeout", type=int, default=8, help="Timeout per PQC handshake")
+    parser.add_argument("--pqc-openssl", default="openssl", help="OpenSSL executable for PQC probes")
+    parser.add_argument("--pqc-ssh", default="ssh", help="OpenSSH executable for PQC probes")
+    parser.add_argument("--pqc-ca-file", help="Additional CA file for PQC TLS verification")
+    parser.add_argument("--pqc-known-hosts", help="Existing trusted SSH known_hosts file; otherwise isolated unverified TOFU")
+    parser.add_argument("--pqc-ssh-user", default="pqc-probe", help="SSH username for unauthenticated probe; no credentials sent")
     return parser
 
 
@@ -2110,11 +2128,243 @@ def serialise_result(result: HostResult) -> dict[str, Any]:
     }
 
 
+# Explicit allowlists: a name containing 'pq' is not proof of PQ security.
+TLS_PQ_GROUPS = ('X25519MLKEM768', 'SecP256r1MLKEM768', 'SecP384r1MLKEM1024',
+                 'MLKEM768', 'MLKEM1024', 'MLKEM512')
+SSH_PQ_KEX = ('mlkem768x25519-sha256', 'sntrup761x25519-sha512',
+              'sntrup761x25519-sha512@openssh.com')
+TLS_PQ_SIGS = ('mldsa44', 'mldsa65', 'mldsa87')
+
+
+def pq_command(command, timeout):
+    """Keep diagnostics, including partial output from a timed-out SSH probe."""
+    env = dict(os.environ, LC_ALL='C')
+    try:
+        p = run_command(command, timeout=timeout, input_text='', env=env)
+        return p.returncode, p.stdout + '\n' + p.stderr, None
+    except subprocess.TimeoutExpired as e:
+        def decode(value):
+            return value.decode(errors='replace') if isinstance(value, bytes) else (value or '')
+        return None, decode(e.stdout) + '\n' + decode(e.stderr), 'timeout'
+    except OSError as e:
+        return None, '', str(e)
+
+
+def pq_list(command, timeout):
+    rc, out, error = pq_command(command, timeout)
+    return set(re.split(r'[:\s,]+', out.lower().strip())) if rc == 0 else set()
+
+
+def pq_match(pattern, output):
+    match = re.search(pattern, output, re.M | re.I)
+    return match.group(1).strip() if match else ''
+
+
+def pq_is_signature(name):
+    return bool(re.search(r'(?i)\b(?:ml[-_]?dsa[-_]?(?:44|65|87)|slh[-_]?dsa)', name))
+
+
+def pq_tls_probe(host, address, port, args, groups=None, sigs=None):
+    endpoint = f'[{address}]:{port}' if ':' in address else f'{address}:{port}'
+    cmd = [args.pqc_openssl, 's_client', '-connect', endpoint, '-showcerts']
+    try:
+        import ipaddress
+        ipaddress.ip_address(host)
+        cmd += ['-verify_ip', host]
+    except ValueError:
+        cmd += ['-servername', host, '-verify_hostname', host]
+    if args.pqc_ca_file:
+        cmd += ['-CAfile', args.pqc_ca_file]
+    if groups:
+        cmd += ['-tls1_3', '-groups', ':'.join(groups)]
+    if sigs:
+        cmd += ['-sigalgs', ':'.join(sigs)]
+    rc, out, error = pq_command(cmd, args.pqc_timeout)
+    group = pq_match(r'^Negotiated TLS1\.3 group:\s*(\S+)', out)
+    if not group or group == '<NULL>':
+        group = pq_match(r'^(?:Peer|Server) Temp Key:\s*([^,\r\n]+)', out)
+    protocol = pq_match(r'^\s*Protocol\s*:\s*(\S+)', out)
+    cipher = pq_match(r'^New,\s*TLSv[^,]+,\s*Cipher is (\S+)', out) or pq_match(r'^\s*Cipher\s*:\s*(\S+)', out)
+    signature = pq_match(r'^Peer signature type:\s*(.+)$', out)
+    verified = bool(re.search(r'^\s*Verify return code:\s*0\s*\(ok\)', out, re.M))
+    # A mere ServerHello or selected group is NOT a completed handshake.
+    complete = rc == 0 and bool(re.search(r'^New,\s*TLSv[^,]+,\s*Cipher is (?!\(NONE\)|0000)\S+', out, re.M)) and bool(cipher and cipher not in ('0000', '(NONE)'))
+    chain = []
+    if complete:
+        for pem in re.findall(r'-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----', out):
+            try:
+                p = run_command([args.pqc_openssl, 'x509', '-noout', '-text'], timeout=args.pqc_timeout, input_text=pem, env=dict(os.environ, LC_ALL='C'))
+                chain.append({'public_key': pq_match(r'^\s*Public Key Algorithm:\s*(.+)$', p.stdout),
+                              'issuer_signature': pq_match(r'^\s*Signature Algorithm:\s*(.+)$', p.stdout)})
+            except (OSError, subprocess.TimeoutExpired):
+                chain.append({'public_key': '', 'issuer_signature': ''})
+    diagnostic = error or ((' | '.join(line.strip() for line in out.splitlines() if re.search(r'error:|alert|no shared|verify error', line, re.I))[-600:] or f'handshake/verification not confirmed (exit {rc})') if not complete or not verified else '')
+    return dict(complete=complete, group=group, protocol=protocol, cipher=cipher,
+                signature=signature, verified=verified and complete, chain=chain,
+                diagnostic=diagnostic, return_code=rc)
+
+
+def pq_ssh_probe(host, address, port, args, kex=None, hostkeys=None):
+    # Isolated temporary TOFU only for capability discovery; never change user's
+    # known_hosts, send credentials, execute commands, or create forwarding.
+    with tempfile.TemporaryDirectory(prefix='pqc-ssh-') as directory:
+        kh = str(Path(directory) / 'known_hosts')
+        strict = 'yes' if args.pqc_known_hosts else 'accept-new'
+        if args.pqc_known_hosts:
+            kh = str(Path(args.pqc_known_hosts).expanduser().resolve())
+        options = dict(BatchMode='yes', PreferredAuthentications='none',
+                       PubkeyAuthentication='no', PasswordAuthentication='no',
+                       KbdInteractiveAuthentication='no', GSSAPIAuthentication='no',
+                       HostbasedAuthentication='no', IdentityAgent='none',
+                       ForwardAgent='no', ClearAllForwardings='yes',
+                       ControlMaster='no', ControlPath='none', UpdateHostKeys='no',
+                       VerifyHostKeyDNS='no', StrictHostKeyChecking=strict,
+                       UserKnownHostsFile=kh, GlobalKnownHostsFile='/dev/null',
+                       HostKeyAlias=host if port == 22 else f'[{host}]:{port}',
+                       ConnectTimeout=str(args.pqc_timeout), ConnectionAttempts='1')
+        if kex:
+            options['KexAlgorithms'] = ','.join(kex)
+        if hostkeys:
+            options['HostKeyAlgorithms'] = ','.join(hostkeys)
+        cmd = [args.pqc_ssh, '-F', '/dev/null', '-vv', '-N', '-T', '-p', str(port), '-l', args.pqc_ssh_user]
+        for key, value in options.items():
+            cmd += ['-o', f'{key}={value}']
+        rc, out, error = pq_command(cmd + ['--', address], args.pqc_timeout + 2)
+    group = pq_match(r'^debug1: kex: algorithm:\s*(\S+)', out)
+    signature = pq_match(r'^debug1: kex: host key algorithm:\s*(\S+)', out)
+    complete = bool(re.search(r'^debug1: SSH2_MSG_NEWKEYS received\s*$', out, re.M))
+    offer = out.split('peer server KEXINIT proposal', 1)
+    offered_kex = pq_match(r'^debug2: KEX algorithms:\s*(.+)$', offer[1]).split(',') if len(offer) == 2 else []
+    offered_hostkeys = pq_match(r'^debug2: host key algorithms:\s*(.+)$', offer[1]).split(',') if len(offer) == 2 else []
+    diagnostic = '' if complete else (error or ' | '.join(out.strip().splitlines()[-4:])[-600:])
+    return dict(complete=complete, group=group, signature=signature,
+                verified=bool(args.pqc_known_hosts and complete), offered_kex=offered_kex,
+                offered_hostkeys=offered_hostkeys, diagnostic=diagnostic, return_code=rc)
+
+
+def pq_category(protocol, group):
+    name = group.lower()
+    if protocol == 'TLS' and name in {s.lower() for s in TLS_PQ_GROUPS}:
+        return 'ML-KEM'
+    if protocol == 'SSH' and name == SSH_PQ_KEX[0]:
+        return 'ML-KEM'
+    if protocol == 'SSH' and name in SSH_PQ_KEX[1:]:
+        return 'SNTRUP'
+    if name in ('x25519', 'x448', 'p-256', 'p-384', 'p-521', 'dh', 'ecdh', 'rsa', 'secp256r1', 'secp384r1', 'secp521r1') or re.fullmatch(r'(?:curve25519-sha256(?:@libssh\.org)?|curve448-sha512|ecdh-sha2-nistp(?:256|384|521)|diffie-hellman-[a-z0-9-]+|ffdhe[0-9]+|brainpoolp[0-9]+r1(?:tls13)?)', name):
+        return 'CLASSICAL'
+    return 'UNKNOWN'
+
+
+def pq_scan_endpoint(protocol, host, port, args, capabilities):
+    try:
+        addresses = resolve_addresses(host, port)
+    except OSError as e:
+        addresses = []
+        dns_error = str(e)
+    else:
+        dns_error = 'no resolved address'
+    if args.one_address:
+        addresses = addresses[:1]
+    if not addresses:
+        return [dict(protocol=protocol, host=host, port=port, address='-', support='UNKNOWN', default='UNKNOWN', authentication='UNKNOWN', fallback='UNKNOWN', diagnostic=dns_error, passed=False)]
+    results = []
+    for address in addresses:
+        if args.progress:
+            print(f'[PQC {protocol}] {host}:{port} ({address})', file=sys.stderr)
+        if protocol == 'TLS':
+            probe = lambda groups=None, sigs=None: pq_tls_probe(host, address, port, args, groups, sigs)
+            candidates = [s for s in TLS_PQ_GROUPS if s.lower() in capabilities['tls_groups']]
+            signatures = [s for s in TLS_PQ_SIGS if s in capabilities['tls_sigs']]
+            classical = [s for s in ('X25519', 'secp256r1', 'secp384r1', 'ffdhe2048') if s.lower() in capabilities['tls_groups']]
+        else:
+            probe = lambda groups=None, sigs=None: pq_ssh_probe(host, address, port, args, groups, sigs)
+            candidates = [s for s in SSH_PQ_KEX if s in capabilities['ssh_kex']]
+            signatures = [s for s in capabilities['ssh_keys'] if pq_is_signature(s)]
+            classical = [s for s in ('curve25519-sha256', 'curve25519-sha256@libssh.org', 'ecdh-sha2-nistp256', 'diffie-hellman-group14-sha256') if s in capabilities['ssh_kex']]
+        default = probe()
+        forced = {}
+        # Test each group individually; one successful group is enough to pass.
+        for group in candidates:
+            forced[group] = probe([group])
+        successes = [group for group, p in forced.items() if p['complete'] and p['group'].lower() == group.lower()]
+        if default['complete'] and pq_category(protocol, default['group']) in ('ML-KEM', 'SNTRUP') and default['group'] not in successes:
+            successes.append(default['group'])
+        nist = any(pq_category(protocol, g) == 'ML-KEM' for g in successes)
+        support = 'ML-KEM' if nist else 'SNTRUP' if successes else 'NOT_PROVEN' if candidates and default['complete'] else 'UNKNOWN'
+        fallback_probe = probe(classical) if classical else None
+        fallback = 'YES' if fallback_probe and fallback_probe['complete'] and pq_category(protocol, fallback_probe['group']) == 'CLASSICAL' else 'NOT_PROVEN' if fallback_probe else 'UNKNOWN'
+        if default['complete'] and pq_category(protocol, default['group']) == 'CLASSICAL':
+            fallback = 'YES'
+        # Use the same PQ KEX and PQ signature in one handshake; not two unrelated successes.
+        pq_auth = None
+        if successes and signatures:
+            selected = next((g for g in successes if pq_category(protocol, g) == 'ML-KEM'), successes[0])
+            pq_auth = probe([selected], signatures)
+        authentication = 'UNKNOWN'
+        if pq_auth and pq_auth['complete'] and pq_is_signature(pq_auth['signature']):
+            if protocol == 'TLS':
+                chain = pq_auth['chain']
+                authentication = 'PQ_SIG_CHAIN_REVIEW' if pq_auth['verified'] and chain and all(pq_is_signature(c['public_key']) and pq_is_signature(c['issuer_signature']) for c in chain) else 'PQ_SIG_CHAIN_NOT_PROVEN'
+            else:
+                authentication = 'PQ_SIG_PINNED' if pq_auth['verified'] else 'PQ_SIG_UNVERIFIED'
+        elif default['complete'] and default['signature']:
+            authentication = ('PQ_SIG_CHAIN_REVIEW' if protocol == 'TLS' else 'PQ_SIG_PINNED' if default['verified'] else 'PQ_SIG_UNVERIFIED') if pq_is_signature(default['signature']) else 'CLASSICAL_OBSERVED' if re.search(r'(?i)rsa|ecdsa|ed25519|ed448|dsa', default['signature']) else 'UNKNOWN'
+        passed = nist if args.pqc_policy == 'nist' else bool(successes)
+        results.append(dict(protocol=protocol, host=host, port=port, address=address,
+                            support=support, default=pq_category(protocol, default['group']) if default['complete'] else 'UNKNOWN',
+                            authentication=authentication, fallback=fallback,
+                            successful_groups=successes, default_probe=default, forced_probes=forced,
+                            classical_probe=fallback_probe, pq_auth_probe=pq_auth,
+                            diagnostic=default['diagnostic'] or ('client has no recognized PQ KEX' if not candidates and not successes else ''),
+                            pq_identity_verified=any(p['complete'] and p['verified'] and p['group'].lower() == g.lower() for g,p in forced.items()) or (default['complete'] and default['verified'] and pq_category(protocol, default['group']) in ('ML-KEM', 'SNTRUP')),
+                            passed=passed))
+    return results
+
+
+def pq_print(results, args):
+    if not results:
+        return
+    print('\nPost-quantum capability (KEX only; not a security guarantee)')
+    rows = [[r['protocol'], f"{r['host']}:{r['port']}", r['address'], r['support'], r['default'], r['authentication'], 'YES' if r.get('pq_identity_verified') else 'NOT_PROVEN', r['fallback'], 'PASS' if r['passed'] else 'FAIL'] for r in results]
+    print(tabulate(rows, headers=['Protocol', 'Endpoint', 'IP', 'PQ KEX offered', 'Default KEX', 'Server auth', 'PQ identity', 'Classical KEX', 'KEX policy'], tablefmt='simple_outline'))
+    if args.details != 'none':
+        for r in results:
+            if args.details == 'all' or not r['passed'] or r['authentication'] != 'PQ_SIG_PINNED':
+                d = r.get('default_probe', {})
+                print(f"  {r['protocol']} {r['host']} ({r['address']}): KEX={d.get('group') or '-'}; signature={d.get('signature') or '-'}; identity={'verified' if d.get('verified') else 'not verified'}; confirmed PQ={', '.join(r.get('successful_groups', [])) or '-'}")
+                if r.get('diagnostic'):
+                    print('    ' + r['diagnostic'])
+                for name, p in r.get('forced_probes', {}).items():
+                    if not p['complete'] and (args.details == 'all' or not r['passed']):
+                        print(f"    {name}: {p['diagnostic'] or 'handshake not completed'}")
+                for c in d.get('chain', []):
+                    print(f"    certificate: key={c['public_key'] or '-'}; issuer signature={c['issuer_signature'] or '-'}")
+    passed_count = sum(r['passed'] for r in results)
+    print(f'  PQC KEX policy ({args.pqc_policy}, {args.pqc}): {"PASS" if passed_count == len(results) else "FAIL"} ({passed_count}/{len(results)} addresses passed)')
+    print('  NOT_PROVEN is not proof of absence. Classical KEX NOT_PROVEN is not proof of a strict PQ policy.')
+    print('  PQ identity means conventional trust verification succeeded on a PQ KEX; it is not PQ authentication.')
+    print('  Server-auth status does not establish a fully PQ trust chain or SSH user authentication.')
+
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     hosts = load_hostnames(args.hostnames, args.file)
-    testssl_engine = validate_args(parser, args, hosts)
+    if not 1 <= args.ssh_port <= 65535 or args.pqc_timeout < 1:
+        parser.error("invalid SSH port or PQC timeout")
+    if args.pqc == "off" and (args.ssh or args.ssh_only or args.ssh_host or args.pqc_only):
+        parser.error("SSH/PQC-only options require PQC scanning")
+    if args.prepare_testssl and (args.ssh_only or args.pqc_only):
+        parser.error("--prepare-testssl cannot be combined with PQC-only modes")
+    ssh_hosts = load_hostnames((hosts if args.ssh or args.ssh_only else []) + args.ssh_host, None)
+    if not hosts and not ssh_hosts and not args.prepare_testssl:
+        parser.error("provide at least one target")
+    tls_hosts = [] if args.ssh_only else hosts
+    original_hosts = [] if args.pqc_only or args.ssh_only else tls_hosts
+    if not original_hosts and not args.prepare_testssl:
+        args.tls_scan = "off"
+    testssl_engine = validate_args(parser, args, hosts or ssh_hosts)
     testssl_path = testssl_engine.path if testssl_engine else None
 
     if args.prepare_testssl:
@@ -2168,7 +2418,7 @@ def main() -> int:
     results: list[HostResult] = []
     revocation_cache = RevocationCache()
 
-    for host in hosts:
+    for host in original_hosts:
         if args.progress:
             print(f"[local] {host}:{args.port}", file=sys.stderr)
         local = check_local(
@@ -2220,17 +2470,30 @@ def main() -> int:
 
         results.append(evaluate_host(local, scan, args))
 
-    print_summary(
-        results,
-        scan_enabled=args.tls_scan != "off",
-        ping_enabled=not args.no_ping,
-        revocation_enabled=args.revocation != "off",
-    )
+    if results:
+        print_summary(
+            results,
+            scan_enabled=args.tls_scan != "off",
+            ping_enabled=not args.no_ping,
+            revocation_enabled=args.revocation != "off",
+        )
 
     if args.details != "none":
         for result in results:
             print_details(result, args, include_success=args.details == "all")
 
+    pq_results = []
+    capabilities = {}
+    if args.pqc != "off":
+        if tls_hosts:
+            capabilities.update(tls_groups=pq_list([args.pqc_openssl, "list", "-tls1_3", "-tls-groups"], args.pqc_timeout), tls_sigs=pq_list([args.pqc_openssl, "list", "-tls-signature-algorithms"], args.pqc_timeout))
+        if ssh_hosts:
+            capabilities.update(ssh_kex=pq_list([args.pqc_ssh, "-Q", "kex"], args.pqc_timeout), ssh_keys=pq_list([args.pqc_ssh, "-Q", "HostKeyAlgorithms"], args.pqc_timeout))
+        for host in tls_hosts:
+            pq_results.extend(pq_scan_endpoint("TLS", host, args.port, args, capabilities))
+        for host in ssh_hosts:
+            pq_results.extend(pq_scan_endpoint("SSH", host, args.ssh_port, args, capabilities))
+        pq_print(pq_results, args)
     if args.json:
         payload = {
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -2259,13 +2522,16 @@ def main() -> int:
                 "phone_out": args.revocation != "off",
             },
             "results": [serialise_result(result) for result in results],
+            "pqc": {"policy": args.pqc_policy, "mode": args.pqc,
+                    "client_capabilities": {k: sorted(v) for k, v in capabilities.items()},
+                    "results": pq_results},
         }
         Path(args.json).write_text(
             json.dumps(payload, indent=2, sort_keys=True),
             encoding="utf-8",
         )
 
-    return 0 if all(result.passed for result in results) else 1
+    return 0 if all(result.passed for result in results) and (args.pqc != "require" or all(r["passed"] for r in pq_results)) else 1
 
 
 if __name__ == "__main__":
