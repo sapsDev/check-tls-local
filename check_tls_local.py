@@ -51,7 +51,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCRIPT_VERSION = "2.4.0"
+SCRIPT_VERSION = "2.4.1"
 DEFAULT_USER_AGENT = f"check_tls_local/{SCRIPT_VERSION}"
 
 try:
@@ -2131,8 +2131,12 @@ def serialise_result(result: HostResult) -> dict[str, Any]:
 # Explicit allowlists: a name containing 'pq' is not proof of PQ security.
 TLS_PQ_GROUPS = ('X25519MLKEM768', 'SecP256r1MLKEM768', 'SecP384r1MLKEM1024',
                  'MLKEM768', 'MLKEM1024', 'MLKEM512')
-SSH_PQ_KEX = ('mlkem768x25519-sha256', 'sntrup761x25519-sha512',
-              'sntrup761x25519-sha512@openssh.com')
+# RFC 10042 hybrid ML-KEM key exchanges; only probe client-supported names.
+SSH_MLKEM_KEX = ('mlkem768x25519-sha256', 'mlkem768nistp256-sha256',
+                 'mlkem1024nistp384-sha384')
+SSH_SNTRUP_KEX = ('sntrup761x25519-sha512', 'sntrup761x25519-sha512@openssh.com')
+SSH_PQ_KEX = SSH_MLKEM_KEX + SSH_SNTRUP_KEX
+SSH_PQ_SIGS = ('ssh-mldsa44-ed25519', 'ssh-mldsa44-ed25519-cert')
 TLS_PQ_SIGS = ('mldsa44', 'mldsa65', 'mldsa87')
 
 
@@ -2246,13 +2250,22 @@ def pq_category(protocol, group):
     name = group.lower()
     if protocol == 'TLS' and name in {s.lower() for s in TLS_PQ_GROUPS}:
         return 'ML-KEM'
-    if protocol == 'SSH' and name == SSH_PQ_KEX[0]:
+    if protocol == 'SSH' and name in SSH_MLKEM_KEX:
         return 'ML-KEM'
-    if protocol == 'SSH' and name in SSH_PQ_KEX[1:]:
+    if protocol == 'SSH' and name in SSH_SNTRUP_KEX:
         return 'SNTRUP'
     if name in ('x25519', 'x448', 'p-256', 'p-384', 'p-521', 'dh', 'ecdh', 'rsa', 'secp256r1', 'secp384r1', 'secp521r1') or re.fullmatch(r'(?:curve25519-sha256(?:@libssh\.org)?|curve448-sha512|ecdh-sha2-nistp(?:256|384|521)|diffie-hellman-[a-z0-9-]+|ffdhe[0-9]+|brainpoolp[0-9]+r1(?:tls13)?)', name):
         return 'CLASSICAL'
     return 'UNKNOWN'
+
+
+def pq_ssh_auth_status(probe):
+    if not probe['verified']:
+        return 'PQ_SIG_UNVERIFIED'
+    # A hybrid host certificate may still rely on a classical CA signature.
+    if '-cert' in probe['signature'].lower():
+        return 'PQ_SIG_CHAIN_REVIEW'
+    return 'PQ_SIG_PINNED'
 
 
 def pq_scan_endpoint(protocol, host, port, args, capabilities):
@@ -2279,7 +2292,7 @@ def pq_scan_endpoint(protocol, host, port, args, capabilities):
         else:
             probe = lambda groups=None, sigs=None: pq_ssh_probe(host, address, port, args, groups, sigs)
             candidates = [s for s in SSH_PQ_KEX if s in capabilities['ssh_kex']]
-            signatures = [s for s in capabilities['ssh_keys'] if pq_is_signature(s)]
+            signatures = [s for s in SSH_PQ_SIGS if s in capabilities['ssh_keys']]
             classical = [s for s in ('curve25519-sha256', 'curve25519-sha256@libssh.org', 'ecdh-sha2-nistp256', 'diffie-hellman-group14-sha256') if s in capabilities['ssh_kex']]
         default = probe()
         forced = {}
@@ -2306,9 +2319,9 @@ def pq_scan_endpoint(protocol, host, port, args, capabilities):
                 chain = pq_auth['chain']
                 authentication = 'PQ_SIG_CHAIN_REVIEW' if pq_auth['verified'] and chain and all(pq_is_signature(c['public_key']) and pq_is_signature(c['issuer_signature']) for c in chain) else 'PQ_SIG_CHAIN_NOT_PROVEN'
             else:
-                authentication = 'PQ_SIG_PINNED' if pq_auth['verified'] else 'PQ_SIG_UNVERIFIED'
+                authentication = pq_ssh_auth_status(pq_auth)
         elif default['complete'] and default['signature']:
-            authentication = ('PQ_SIG_CHAIN_REVIEW' if protocol == 'TLS' else 'PQ_SIG_PINNED' if default['verified'] else 'PQ_SIG_UNVERIFIED') if pq_is_signature(default['signature']) else 'CLASSICAL_OBSERVED' if re.search(r'(?i)rsa|ecdsa|ed25519|ed448|dsa', default['signature']) else 'UNKNOWN'
+            authentication = ('PQ_SIG_CHAIN_REVIEW' if protocol == 'TLS' else pq_ssh_auth_status(default)) if pq_is_signature(default['signature']) else 'CLASSICAL_OBSERVED' if re.search(r'(?i)rsa|ecdsa|ed25519|ed448|dsa', default['signature']) else 'UNKNOWN'
         passed = nist if args.pqc_policy == 'nist' else bool(successes)
         results.append(dict(protocol=protocol, host=host, port=port, address=address,
                             support=support, default=pq_category(protocol, default['group']) if default['complete'] else 'UNKNOWN',
