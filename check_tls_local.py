@@ -24,9 +24,9 @@ Two scan modes are available:
 * rating: run only the checks required for the SSL-Labs-like grade
 * full:   run the complete testssl.sh default scan, including client simulation
 
-Successful hosts with a conclusive revocation result stay compact. Detailed
-findings and inconclusive revocation warnings are printed unless --details none
-is selected.
+Version 2.5 combines TLS and PQC results in one color-aware security overview,
+with per-address cryptographic details and compact findings. Use --raw-details
+for original diagnostics; --details none prints only the overview.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCRIPT_VERSION = "2.4.1"
+SCRIPT_VERSION = "2.5.0"
 DEFAULT_USER_AGENT = f"check_tls_local/{SCRIPT_VERSION}"
 
 try:
@@ -1893,6 +1893,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pqc-ca-file", help="Additional CA file for PQC TLS verification")
     parser.add_argument("--pqc-known-hosts", help="Existing trusted SSH known_hosts file; otherwise isolated unverified TOFU")
     parser.add_argument("--pqc-ssh-user", default="pqc-probe", help="SSH username for unauthenticated probe; no credentials sent")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="ANSI colors; auto respects terminal detection and NO_COLOR")
+    parser.add_argument("--no-color", dest="color", action="store_const", const="never",
+                        help="Alias for --color never")
+    parser.add_argument("--sort", choices=("input", "attention"), default="input",
+                        help="Preserve input order or list failed/warning services first")
+    parser.add_argument("--raw-details", action="store_true",
+                        help="Also print original TLS and stored per-probe PQC diagnostics")
     return parser
 
 
@@ -1913,6 +1921,8 @@ def validate_args(
         parser.error("timeouts must be positive")
     if not 1 <= args.revocation_max_download_mib <= 256:
         parser.error("--revocation-max-download-mib must be between 1 and 256")
+    if args.raw_details and args.details == "none":
+        parser.error("--raw-details cannot be combined with --details none")
     if args.max_details < 1:
         parser.error("--max-details must be positive")
     if args.no_http:
@@ -1939,54 +1949,6 @@ def validate_args(
 
 def status(value: bool) -> str:
     return "OK" if value else "FAIL"
-
-
-def print_summary(
-    results: list[HostResult],
-    *,
-    scan_enabled: bool,
-    ping_enabled: bool,
-    revocation_enabled: bool,
-) -> None:
-    headers = ["Host", "CNAME"]
-    if ping_enabled:
-        headers.append("Ping")
-    headers += ["DNS", "TCP", "Certificate", "Expires", "Days"]
-    if revocation_enabled:
-        headers.append("Revocation")
-    if scan_enabled:
-        headers += ["TLS grade", "Worst finding"]
-    headers.append("Result")
-
-    rows: list[list[Any]] = []
-    for result in results:
-        local = result.local
-        row: list[Any] = [local.host, local.cname]
-        if ping_enabled:
-            row.append(status(local.ping))
-        row.extend(
-            [
-                status(local.dns),
-                status(local.tcp),
-                status(local.verified and local.date_valid),
-                local.not_after,
-                local.days_left if local.days_left is not None else "-",
-            ]
-        )
-        if revocation_enabled:
-            row.append(local.revocation.status)
-        if scan_enabled:
-            scan = result.testssl
-            row.extend(
-                [
-                    "ERROR" if scan and scan.scan_error else (scan.worst_grade if scan else "-"),
-                    scan.worst_severity if scan else "-",
-                ]
-            )
-        row.append("OK" if result.passed else "FAIL")
-        rows.append(row)
-
-    print(tabulate(rows, headers=headers, tablefmt="simple_outline", stralign="left"))
 
 
 def finding_sort_key(finding: Finding) -> tuple[int, str, str]:
@@ -2334,30 +2296,369 @@ def pq_scan_endpoint(protocol, host, port, args, capabilities):
     return results
 
 
-def pq_print(results, args):
-    if not results:
-        return
-    print('\nPost-quantum capability (KEX only; not a security guarantee)')
-    rows = [[r['protocol'], f"{r['host']}:{r['port']}", r['address'], r['support'], r['default'], r['authentication'], 'YES' if r.get('pq_identity_verified') else 'NOT_PROVEN', r['fallback'], 'PASS' if r['passed'] else 'FAIL'] for r in results]
-    print(tabulate(rows, headers=['Protocol', 'Endpoint', 'IP', 'PQ KEX offered', 'Default KEX', 'Server auth', 'PQ identity', 'Classical KEX', 'KEX policy'], tablefmt='simple_outline'))
-    if args.details != 'none':
-        for r in results:
-            if args.details == 'all' or not r['passed'] or r['authentication'] != 'PQ_SIG_PINNED':
-                d = r.get('default_probe', {})
-                print(f"  {r['protocol']} {r['host']} ({r['address']}): KEX={d.get('group') or '-'}; signature={d.get('signature') or '-'}; identity={'verified' if d.get('verified') else 'not verified'}; confirmed PQ={', '.join(r.get('successful_groups', [])) or '-'}")
-                if r.get('diagnostic'):
-                    print('    ' + r['diagnostic'])
-                for name, p in r.get('forced_probes', {}).items():
-                    if not p['complete'] and (args.details == 'all' or not r['passed']):
-                        print(f"    {name}: {p['diagnostic'] or 'handshake not completed'}")
-                for c in d.get('chain', []):
-                    print(f"    certificate: key={c['public_key'] or '-'}; issuer signature={c['issuer_signature'] or '-'}")
-    passed_count = sum(r['passed'] for r in results)
-    print(f'  PQC KEX policy ({args.pqc_policy}, {args.pqc}): {"PASS" if passed_count == len(results) else "FAIL"} ({passed_count}/{len(results)} addresses passed)')
-    print('  NOT_PROVEN is not proof of absence. Classical KEX NOT_PROVEN is not proof of a strict PQ policy.')
-    print('  PQ identity means conventional trust verification succeeded on a PQ KEX; it is not PQ authentication.')
-    print('  Server-auth status does not establish a fully PQ trust chain or SSH user authentication.')
+# Presentation only: the probe results, JSON schema and exit policy are unchanged.
+class ReportColor:
+    CODES = {'good': '32', 'bad': '31', 'warn': '33', 'muted': '90',
+             'heading': '1;36', 'plain': ''}
 
+    def __init__(self, mode):
+        self.enabled = mode == 'always' or (
+            mode == 'auto' and sys.stdout.isatty()
+            and 'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb'
+        )
+
+    def __call__(self, value, tone='plain'):
+        # Prevent terminal control sequences in server-supplied data. Keep
+        # intentional newlines for multi-line cells; expand tabs to spaces.
+        value = re.sub(r'[\x00-\x09\x0b-\x1f\x7f-\x9f]', ' ', str(value))
+        code = self.CODES[tone]
+        return f'\033[{code}m{value}\033[0m' if self.enabled and code else value
+
+
+PQ_AUTH_DISPLAY = {
+    'CLASSICAL_OBSERVED': ('Classical', 'warn'),
+    'PQ_SIG_PINNED': ('PQ pinned', 'good'),
+    'PQ_SIG_UNVERIFIED': ('PQ unverified', 'warn'),
+    'PQ_SIG_CHAIN_REVIEW': ('PQ review', 'warn'),
+    'PQ_SIG_CHAIN_NOT_PROVEN': ('PQ chain?', 'warn'),
+    'UNKNOWN': ('Unknown', 'muted'),
+}
+
+
+def report_table(rows, headers):
+    if rows:
+        print(tabulate(rows, headers=headers, tablefmt='simple_outline',
+                       stralign='left', disable_numparse=True))
+
+
+def report_endpoint(key):
+    protocol, host, port = key
+    endpoint = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+    return f'{protocol} {endpoint}'
+
+
+def report_probe_complete(r):
+    probes = [r.get('default_probe'), r.get('classical_probe'), r.get('pq_auth_probe'),
+              *r.get('forced_probes', {}).values()]
+    return any(p and p.get('complete') for p in probes)
+
+
+def report_uniform(values, labels, color, *, mixed_tone='warn'):
+    values = list(values)
+    if not values:
+        return color('-', 'muted')
+    unique = set(values)
+    if len(unique) == 1:
+        label, tone = labels.get(values[0], (values[0], 'muted'))
+        return color(label, tone)
+    return color('Mixed', mixed_tone)
+
+
+def report_state(local, pq, args):
+    """Return presentation status; WARN does not affect exit status."""
+    baseline_fail = local is not None and not local.passed
+    pq_unmet = bool(pq) and not all(r['passed'] for r in pq)
+    pq_fail = args.pqc == 'require' and pq_unmet
+    if baseline_fail or pq_fail:
+        sources = '+'.join(name for name, fail in [('TLS', baseline_fail), ('PQ', pq_fail)] if fail)
+        return 'FAIL ' + sources
+    if (local and local.warnings) or pq_unmet or any(
+        r.get('authentication') != 'PQ_SIG_PINNED'
+        or r.get('default') not in ('ML-KEM', 'SNTRUP')
+        or not r.get('pq_identity_verified')
+        for r in pq
+    ):
+        return 'WARN'
+    return 'OK'
+
+
+def report_access(local, pq, color):
+    if local is not None:
+        if not local.local.dns:
+            return color('DNS FAIL', 'bad')
+        if not local.local.tcp:
+            return color('TCP FAIL', 'bad')
+    if pq:
+        if all(r['address'] == '-' for r in pq):
+            return color('DNS FAIL', 'bad')
+        count = sum(report_probe_complete(r) for r in pq)
+        if count == len(pq):
+            return color('OK', 'good')
+        if count:
+            return color(f'{count}/{len(pq)} KEX', 'warn')
+        return color('No KEX', 'warn')
+    return color('OK', 'good') if local is not None else color('-', 'muted')
+
+
+def report_baseline_cells(result, args, color):
+    if result is None:
+        return [color('-', 'muted')]*5
+    local, scan = result.local, result.testssl
+    if local.days_left is None:
+        days = color('?', 'warn') if local.tcp else color('-', 'muted')
+    else:
+        days = color(f'{local.days_left}d', 'bad' if not local.date_valid or local.days_left < args.warn_days
+                     else 'warn' if local.days_left < 60 else 'good')
+    cert = color('OK', 'good') if local.verified and local.date_valid else color('FAIL', 'bad') if local.tcp else color('-', 'muted')
+    rev = local.revocation.status
+    rev_label = {'UNAVAILABLE': 'Unknown', 'NOT_PROVIDED': 'No URI', 'UNKNOWN': 'Unknown', 'OFF': '-'}.get(rev, rev)
+    rev_tone = 'good' if rev == 'GOOD' else 'bad' if rev == 'REVOKED' or (args.revocation == 'hard' and rev != 'GOOD') else 'muted' if rev == 'OFF' or not local.tcp else 'warn'
+    if scan is None:
+        grade = severity = color('-', 'muted')
+    else:
+        grade = color('ERROR', 'bad') if scan.scan_error else color(scan.worst_grade, 'good' if grade_meets_minimum(scan.worst_grade, args.min_grade) else 'bad')
+        severity = color(scan.worst_severity, 'bad' if severity_at_least(scan.worst_severity, args.fail_severity) else 'warn' if scan.worst_severity != '-' else 'muted')
+    return [grade, cert, days, color(rev_label, rev_tone), severity]
+
+
+def report_pq_cells(pq, args, color):
+    if not pq:
+        return [color('-', 'muted')]*3
+    support_labels = {
+        'ML-KEM': ('ML-KEM', 'good'),
+        'SNTRUP': ('SNTRUP', 'good' if args.pqc_policy == 'hybrid' else 'warn'),
+        'NOT_PROVEN': ('Not proven', 'bad' if args.pqc == 'require' else 'warn'),
+        'UNKNOWN': ('Unknown', 'muted'),
+    }
+    default_labels = {'ML-KEM': ('ML-KEM', 'good'), 'SNTRUP': ('SNTRUP', 'good'),
+                      'CLASSICAL': ('Classical', 'warn'), 'UNKNOWN': ('Unknown', 'muted')}
+    support = report_uniform((r['support'] for r in pq), support_labels, color)
+    # Mixed-address deployments must not look fully upgraded.
+    if len(pq) > 1:
+        passed = sum(r['passed'] for r in pq)
+        support += color(f' {passed}/{len(pq)}', 'good' if passed == len(pq) else 'bad' if args.pqc == 'require' else 'warn')
+    return [support, report_uniform((r['default'] for r in pq), default_labels, color),
+            report_uniform((r['authentication'] for r in pq), PQ_AUTH_DISPLAY, color)]
+
+
+def report_short_error(text):
+    """Collapse repeated library-specific error strings without changing evidence."""
+    text = ' '.join(str(text or '').split())
+    low = text.lower()
+    if 'timeout' in low or 'timed out' in low:
+        return 'timeout'
+    alert = re.search(r'alert number\s+(\d+)', low)
+    if alert:
+        number = alert.group(1)
+        return {'40': 'handshake alert 40', '70': 'protocol version alert 70',
+                '71': 'insufficient security alert 71', '80': 'internal error alert 80'}.get(number, f'TLS alert {number}')
+    for needle, label in [('connection refused', 'connection refused'),
+                          ('no route to host', 'no route to host'),
+                          ('network is unreachable', 'network unreachable'),
+                          ('no matching key exchange method', 'no matching KEX'),
+                          ('no matching host key type', 'no matching host key'),
+                          ('no shared', 'no shared algorithm'),
+                          ('host key verification failed', 'host key verification failed'),
+                          ('certificate verify failed', 'certificate verification failed'),
+                          ('verify error', 'certificate verification error')]:
+        if needle in low:
+            return label
+    if 'handshake failure' in low:
+        return 'handshake failure'
+    if 'protocol version' in low:
+        return 'protocol version error'
+    if not text:
+        return 'handshake not completed'
+    # Unknown diagnostics: retain readable evidence, remove volatile prefix.
+    text = re.sub(r'\b[0-9A-Fa-f]{12,}:error:', 'error:', text)
+    return text[:140] + ('...' if len(text) > 140 else '')
+
+
+def report_forced_outcome(r, color):
+    forced = r.get('forced_probes', {})
+    if not forced:
+        return color('Not run', 'muted')
+    confirmed = sum(bool(p.get('complete') and p.get('group', '').lower() == name.lower())
+                    for name, p in forced.items())
+    reasons = {}
+    for name, p in forced.items():
+        if p.get('complete') and p.get('group', '').lower() == name.lower():
+            continue
+        reason = 'different group selected' if p.get('complete') else report_short_error(p.get('diagnostic'))
+        reasons[reason] = reasons.get(reason, 0) + 1
+    count_text = f'{confirmed}/{len(forced)} confirmed'
+    # Fit the common all-failed case into one short cell.
+    if not confirmed and len(reasons) == 1:
+        reason, count = next(iter(reasons.items()))
+        return color(report_wrap(f'0/{len(forced)}; {count}x {reason}', 34), 'warn')
+    lines = [color(count_text, 'good' if confirmed else 'warn')]
+    lines.extend(color(report_wrap(f'{count}x {reason}', 34), 'muted') for reason, count in reasons.items())
+    return '\n'.join(lines)
+
+
+def report_wrap(value, width):
+    import textwrap
+    return '\n'.join(textwrap.fill(line, width=width, break_long_words=True,
+                                   break_on_hyphens=False) for line in str(value).splitlines())
+
+
+def report_notes(local, pq, args):
+    """One set of actionable findings per endpoint, not one block per probe."""
+    notes = []
+    if local:
+        l = local.local
+        # DNS and TCP failures make the downstream certificate checks unavailable.
+        # Keep the underlying failure list intact in JSON and raw output.
+        if not l.dns:
+            notes.append(('FAIL', 'DNS resolution failed'))
+        elif not l.tcp:
+            notes.append(('FAIL', f'TCP port {l.port} not reachable; certificate and TLS checks unavailable'))
+        else:
+            notes.extend(('FAIL', f) for f in dict.fromkeys(local.failures))
+            notes.extend(('WARN', w) for w in dict.fromkeys(local.warnings))
+        scan = local.testssl
+        if scan:
+            notes.extend(('WARN', w) for w in dict.fromkeys(scan.grade_reasons + scan.grade_warnings))
+            findings = sorted((f for f in scan.security_findings
+                               if severity_at_least(f.severity, args.detail_severity)), key=finding_sort_key)
+            notes.extend((f.severity, f'{f.identifier}: {f.text}' +
+                          (f' [{", ".join(v for v in (f.cve, f.cwe) if v)}]' if f.cve or f.cwe else ''))
+                         for f in findings[:args.max_details])
+            if len(findings) > args.max_details:
+                notes.append(('INFO', f'{len(findings) - args.max_details} more findings; see JSON'))
+            notes.extend(('WARN', f'{f.identifier}: {f.text}') for f in scan.scanner_warnings[:args.max_details])
+        if args.details == 'all':
+            notes.append(('INFO', f'Local TLS: {l.tls_version}; cipher={l.cipher}'))
+            if not args.no_ping:
+                notes.append(('INFO', f'ICMP: {status(l.ping)}; DNS: {status(l.dns)}; TCP: {status(l.tcp)}'))
+        if args.details == 'all' or not local.passed or local.warnings:
+            if l.cname != '-':
+                notes.append(('INFO', f'CNAME: {l.cname}'))
+            if l.days_left is not None:
+                notes.append(('INFO', f'Certificate expires {l.not_after} ({l.days_left} days)'))
+    if pq:
+        passed = sum(r['passed'] for r in pq)
+        if passed != len(pq):
+            tone = 'FAIL' if args.pqc == 'require' else 'WARN'
+            notes.append((tone, f'PQC {args.pqc_policy} KEX policy: {passed}/{len(pq)} addresses meet policy'))
+        if any(r['support'] == 'UNKNOWN' for r in pq):
+            notes.append(('WARN', 'PQC capability inconclusive on at least one address'))
+        if any(r['default'] == 'CLASSICAL' for r in pq) and passed:
+            notes.append(('WARN', 'Classical KEX negotiated by default on at least one address'))
+        if any(r['authentication'] == 'CLASSICAL_OBSERVED' for r in pq):
+            notes.append(('WARN', 'Classical server signature observed; PQ authentication not demonstrated'))
+        if any(r['authentication'].startswith('PQ_SIG_') and r['authentication'] != 'PQ_SIG_PINNED' for r in pq):
+            notes.append(('WARN', 'PQ server signature observed; trust chain or identity requires review'))
+        if passed and any(r['passed'] and not r.get('pq_identity_verified') for r in pq):
+            notes.append(('WARN', 'PQ KEX demonstrated without verified peer identity on at least one address'))
+    return list(dict.fromkeys(notes))
+
+
+def print_security_report(results, pq_results, args):
+    color = ReportColor(args.color)
+    # Merge by service identity, never by CNAME or IP (virtual hosts may differ).
+    local_map = {('TLS', r.local.host, r.local.port): r for r in results}
+    pq_map = {}
+    for r in pq_results:
+        pq_map.setdefault((r['protocol'], r['host'], r['port']), []).append(r)
+    keys = list(dict.fromkeys([*local_map, *pq_map]))
+    if not keys:
+        return
+    states = {k: report_state(local_map.get(k), pq_map.get(k, []), args) for k in keys}
+    if args.sort == 'attention':
+        keys.sort(key=lambda k: 0 if states[k].startswith('FAIL') else 1 if states[k] == 'WARN' else 2)
+    state_tone = lambda s: 'bad' if s.startswith('FAIL') else 'warn' if s == 'WARN' else 'good'
+    fail = sum(s.startswith('FAIL') for s in states.values())
+    warn = sum(s == 'WARN' for s in states.values())
+    print(color(f'\nSECURITY OVERVIEW  |  {len(keys)} services', 'heading'))
+    print('  ' + '   '.join([color(f'{len(keys)-fail-warn} OK', 'good'), color(f'{warn} WARN', 'warn'), color(f'{fail} FAIL', 'bad')]))
+    headers = ['Service', 'Access']
+    if results:
+        headers += ['Grade', 'Cert', 'Life', 'Rev', 'Worst']
+    if pq_results:
+        headers += ['PQ KEX', 'Default KEX', 'Srv auth']
+    headers.append('Result')
+    rows = []
+    for k in keys:
+        local, pq = local_map.get(k), pq_map.get(k, [])
+        row = [color(report_endpoint(k)), report_access(local, pq, color)]
+        if results:
+            row.extend(report_baseline_cells(local, args, color))
+        if pq_results:
+            row.extend(report_pq_cells(pq, args, color))
+        row.append(color(states[k], state_tone(states[k])))
+        rows.append(row)
+    report_table(rows, headers)
+    if pq_results:
+        passed = sum(r['passed'] for r in pq_results)
+        unknown = sum(r['support'] == 'UNKNOWN' for r in pq_results)
+        not_proven = sum(r['support'] == 'NOT_PROVEN' for r in pq_results)
+        print('  PQ KEX policy (' + args.pqc_policy + ', ' + args.pqc + '): ' +
+              color(f'{passed}/{len(pq_results)} address checks meet policy', 'good' if passed == len(pq_results) else 'bad' if args.pqc == 'require' else 'warn') +
+              f'; {not_proven} not proven, {unknown} inconclusive.')
+        print('  Mixed = addresses differ; x/y = addresses meeting KEX policy. Classical = observed, not proof of no PQ support.')
+        print('  PQ KEX is not PQ authentication. Unknown/not proven does not establish absence or a cryptographic break.')
+    print('  FAIL TLS/PQ = unmet configured policy; WARN = advisory only (does not change exit code).')
+    if results:
+        print('  Rev = revocation status; Worst = highest actionable testssl.sh severity. Local certificate checks are not per-address.')
+    if args.details == 'none':
+        return
+    selected = [k for k in keys if args.details == 'all' or states[k] != 'OK']
+    if not selected:
+        return
+    if pq_results:
+        print(color('\nCRYPTOGRAPHIC DETAILS  |  per address', 'heading'))
+        detail_rows = []
+        for k in selected:
+            for r in pq_map.get(k, []):
+                d = r.get('default_probe') or {}
+                auth = r.get('pq_auth_probe') or {}
+                group = d.get('group') if d.get('complete') else None
+                sig = d.get('signature') if d.get('complete') else None
+                category = r['default']
+                signature = color(report_wrap(sig or '-', 25), 'good' if sig and pq_is_signature(sig) and d.get('verified') and r['authentication'] == 'PQ_SIG_PINNED' else 'warn' if sig else 'muted')
+                if auth.get('complete') and auth.get('signature') and auth.get('signature') != sig:
+                    signature += '\n' + color(report_wrap('PQ: ' + auth['signature'], 25), 'good' if r['authentication'] == 'PQ_SIG_PINNED' and auth.get('verified') else 'warn')
+                successful = r.get('successful_groups', [])
+                pq_groups = '\n'.join(color(report_wrap(g, 25), 'good') for g in successful) or color('-', 'muted')
+                trust = color('Default OK', 'good') if d.get('verified') else color('Default ?', 'muted')
+                if successful:
+                    trust += '\n' + (color('PQ KEX OK', 'good') if r.get('pq_identity_verified') else color('PQ KEX ?', 'warn'))
+                if r.get('fallback') == 'YES':
+                    fallback = color('Yes', 'plain')
+                else:
+                    fallback = color('Not proven' if r.get('fallback') == 'NOT_PROVEN' else 'Unknown', 'muted')
+                outcome = report_forced_outcome(r, color)
+                if not d.get('complete'):
+                    outcome += '\n' + color(report_wrap('Default: ' + report_short_error(r.get('diagnostic')), 32), 'warn')
+                # Wrap each individual diagnostic before applying ANSI.
+                detail_rows.append([color(report_endpoint(k)), color(r['address']),
+                                    color(report_wrap(group or '-', 25), 'good' if category in ('ML-KEM', 'SNTRUP') else 'warn' if category == 'CLASSICAL' else 'muted'),
+                                    signature, pq_groups, trust, fallback, outcome])
+        report_table(detail_rows, ['Service', 'IP', 'Default KEX', 'Server signature', 'Confirmed PQ groups', 'Identity', 'Classic KEX', 'PQ probes'])
+        print('  Identity = conventional peer trust on that handshake, not a fully PQ trust chain or SSH user authentication.')
+        print('  Classic KEX not proven does not establish a PQ-only configuration.')
+    else:
+        print(color('\nTLS DETAILS', 'heading'))
+        report_table([[color(report_endpoint(k)), color('\n'.join(local_map[k].local.addresses) or '-'),
+                       color(local_map[k].local.cname), color(local_map[k].local.tls_version),
+                       color(local_map[k].local.cipher), color(local_map[k].local.not_after)]
+                      for k in selected if k in local_map], ['Service', 'IP', 'CNAME', 'TLS', 'Cipher', 'Expires'])
+    print(color('\nFINDINGS & DIAGNOSTICS', 'heading'))
+    width = max(45, min(100, shutil.get_terminal_size((140, 24)).columns - 55))
+    note_rows = []
+    for k in selected:
+        notes = report_notes(local_map.get(k), pq_map.get(k, []), args)
+        if notes:
+            lines = []
+            for level, text in notes:
+                tone = 'bad' if level in ('FAIL', 'HIGH', 'CRITICAL') else 'warn' if level in ('WARN', 'MEDIUM', 'LOW') else 'muted'
+                lines.append(color(report_wrap(f'{level}: {text}', width), tone))
+            note_rows.append([color(report_endpoint(k)), '\n'.join(lines)])
+    if note_rows:
+        report_table(note_rows, ['Service', 'Findings / action needed'])
+    else:
+        print('  No additional findings.')
+    if args.raw_details:
+        print(color('\nRAW DIAGNOSTICS  |  original detailed output', 'heading'))
+        for r in results:
+            if ('TLS', r.local.host, r.local.port) in selected:
+                print_details(r, args, include_success=True)
+        # Raw diagnostics include the original per-probe error and chain data.
+        for k in selected:
+            for r in pq_map.get(k, []):
+                print(f'\n{report_endpoint(k)} ({r["address"]})')
+                print(json.dumps(r, indent=2, sort_keys=True, ensure_ascii=True))
 
 
 def main() -> int:
@@ -2483,18 +2784,6 @@ def main() -> int:
 
         results.append(evaluate_host(local, scan, args))
 
-    if results:
-        print_summary(
-            results,
-            scan_enabled=args.tls_scan != "off",
-            ping_enabled=not args.no_ping,
-            revocation_enabled=args.revocation != "off",
-        )
-
-    if args.details != "none":
-        for result in results:
-            print_details(result, args, include_success=args.details == "all")
-
     pq_results = []
     capabilities = {}
     if args.pqc != "off":
@@ -2506,7 +2795,7 @@ def main() -> int:
             pq_results.extend(pq_scan_endpoint("TLS", host, args.port, args, capabilities))
         for host in ssh_hosts:
             pq_results.extend(pq_scan_endpoint("SSH", host, args.ssh_port, args, capabilities))
-        pq_print(pq_results, args)
+    print_security_report(results, pq_results, args)
     if args.json:
         payload = {
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
