@@ -27,8 +27,9 @@ Two scan modes are available:
 Version 2.5 combines TLS and PQC results in one color-aware security overview,
 with per-address cryptographic details and compact findings. Use --raw-details
 for original diagnostics; --details none prints only the overview.
-Version 2.5.1 uses a vivid blue/green/red palette with redundant ASCII
-status markers, a legend before the overview and optional light/ANSI palettes.
+Version 2.5.2 adds bright yellow for warnings, blue for information and
+inconclusive results, and retains vivid green/red and explicit ASCII markers.
+The legend appears before the overview; light/ANSI palettes remain available.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCRIPT_VERSION = "2.5.1"
+SCRIPT_VERSION = "2.5.2"
 DEFAULT_USER_AGENT = f"check_tls_local/{SCRIPT_VERSION}"
 
 try:
@@ -2302,22 +2303,26 @@ def pq_scan_endpoint(protocol, host, port, args, capabilities):
 
 # Presentation only: the probe results, JSON schema and exit policy are unchanged.
 class ReportColor:
-    # Three deliberately distinct, saturated status hues. No red/green
-    # gradients and no yellow/orange intermediate states. Status meaning is
-    # also encoded in ASCII markers, independently of the terminal palette.
+    # Four distinct status hues; no red/green gradients. Explicit ASCII
+    # markers make colors redundant. Gray is reserved for unavailable/N/A.
     PALETTES = {
         'vivid': {'good': '1;38;2;0;230;118',    # #00E676
-                  'warn': '1;38;2;56;168;255',  # #38A8FF
+                  'warn': '1;38;2;255;255;102', # #FFFF66
                   'bad': '1;38;2;255;64;77',    # #FF404D
+                  'info': '1;38;2;56;168;255',  # #38A8FF
+                  'unknown': '1;38;2;56;168;255',
                   'muted': '38;2;183;190;200'}, # #B7BEC8
         'light': {'good': '1;38;2;0;128;55',     # #008037
-                  'warn': '1;38;2;0;84;217',    # #0054D9
+                  'warn': '1;38;2;0;0;0;48;2;255;255;102', # black on #FFFF66
                   'bad': '1;38;2;200;0;25',     # #C80019
+                  'info': '1;38;2;0;84;217',    # #0054D9
+                  'unknown': '1;38;2;0;84;217',
                   'muted': '38;2;80;90;105'},   # #505A69
-        'ansi': {'good': '1;92', 'warn': '1;94',
-                 'bad': '1;91', 'muted': '90'},
+        'ansi': {'good': '1;92', 'warn': '1;93', 'bad': '1;91',
+                 'info': '1;94', 'unknown': '1;94', 'muted': '90'},
     }
-    MARKERS = {'good': '+', 'warn': '!', 'bad': 'X', 'muted': '?'}
+    MARKERS = {'good': '+', 'warn': '!', 'bad': 'X',
+               'info': 'i', 'unknown': '?'}
 
     def __init__(self, mode, palette='vivid'):
         self.codes = {**self.PALETTES[palette], 'heading': '1', 'plain': ''}
@@ -2349,7 +2354,7 @@ PQ_AUTH_DISPLAY = {
     'PQ_SIG_UNVERIFIED': ('PQ unverified', 'warn'),
     'PQ_SIG_CHAIN_REVIEW': ('PQ review', 'warn'),
     'PQ_SIG_CHAIN_NOT_PROVEN': ('PQ chain?', 'warn'),
-    'UNKNOWN': ('Unknown', 'muted'),
+    'UNKNOWN': ('Unknown', 'unknown'),
 }
 
 
@@ -2414,7 +2419,7 @@ def report_access(local, pq, color):
             return color.status('OK', 'good')
         if count:
             return color.status(f'{count}/{len(pq)} KEX', 'warn')
-        return color.status('No KEX', 'warn')
+        return color.status('No KEX', 'unknown')
     return color.status('OK', 'good') if local is not None else color.status('-', 'muted')
 
 
@@ -2423,14 +2428,14 @@ def report_baseline_cells(result, args, color):
         return [color('-', 'muted')]*5
     local, scan = result.local, result.testssl
     if local.days_left is None:
-        days = color.status('?', 'warn') if local.tcp else color.status('-', 'muted')
+        days = color.status('?', 'unknown') if local.tcp else color.status('-', 'muted')
     else:
         days = color.status(f'{local.days_left}d', 'bad' if not local.date_valid or local.days_left < args.warn_days
                      else 'warn' if local.days_left < 60 else 'good')
     cert = color.status('OK', 'good') if local.verified and local.date_valid else color.status('FAIL', 'bad') if local.tcp else color.status('-', 'muted')
     rev = local.revocation.status
     rev_label = {'UNAVAILABLE': 'Unknown', 'NOT_PROVIDED': 'No URI', 'UNKNOWN': 'Unknown', 'OFF': '-'}.get(rev, rev)
-    rev_tone = 'good' if rev == 'GOOD' else 'bad' if rev == 'REVOKED' or (args.revocation == 'hard' and rev != 'GOOD') else 'muted' if rev == 'OFF' or not local.tcp else 'warn'
+    rev_tone = 'good' if rev == 'GOOD' else 'bad' if rev == 'REVOKED' or (args.revocation == 'hard' and rev != 'GOOD') else 'muted' if rev == 'OFF' or not local.tcp else 'unknown'
     if scan is None:
         grade = severity = color.status('-', 'muted')
     else:
@@ -2446,10 +2451,10 @@ def report_pq_cells(pq, args, color):
         'ML-KEM': ('ML-KEM', 'good'),
         'SNTRUP': ('SNTRUP', 'good' if args.pqc_policy == 'hybrid' else 'warn'),
         'NOT_PROVEN': ('Not proven', 'bad' if args.pqc == 'require' else 'warn'),
-        'UNKNOWN': ('Unknown', 'muted'),
+        'UNKNOWN': ('Unknown', 'unknown'),
     }
     default_labels = {'ML-KEM': ('ML-KEM', 'good'), 'SNTRUP': ('SNTRUP', 'good'),
-                      'CLASSICAL': ('Classical', 'warn'), 'UNKNOWN': ('Unknown', 'muted')}
+                      'CLASSICAL': ('Classical', 'warn'), 'UNKNOWN': ('Unknown', 'unknown')}
     passed = sum(r['passed'] for r in pq)
     mixed_tone = 'bad' if args.pqc == 'require' and passed != len(pq) else 'warn'
     support = report_uniform((r['support'] for r in pq), support_labels, color,
@@ -2581,7 +2586,10 @@ def print_report_legend(color, args, *, baseline, pq):
         color.status('OK / confirmed', 'good'),
         color.status('Warning / advisory', 'warn'),
         color.status('FAIL / policy violation', 'bad'),
-        color.status('Unknown / inconclusive', 'muted'),
+    ]))
+    print('  ' + '  |  '.join([
+        color.status('Information', 'info'),
+        color.status('Unknown / inconclusive', 'unknown'),
         color('- Not checked / not applicable', 'muted'),
     ]))
     print('  Access      DNS/TCP and, when enabled, handshake availability.')
@@ -2674,19 +2682,19 @@ def print_security_report(results, pq_results, args):
                     signature += '\n' + color.status(report_wrap('PQ: ' + auth['signature'], 25), 'good' if r['authentication'] == 'PQ_SIG_PINNED' and auth.get('verified') else 'warn')
                 successful = r.get('successful_groups', [])
                 pq_groups = '\n'.join(color.status(report_wrap(g, 25), 'good') for g in successful) or color('-', 'muted')
-                trust = color.status('Default OK', 'good') if d.get('verified') else color.status('Default unknown', 'muted')
+                trust = color.status('Default OK', 'good') if d.get('verified') else color.status('Default unknown', 'unknown')
                 if successful:
                     trust += '\n' + (color.status('PQ KEX OK', 'good') if r.get('pq_identity_verified') else color.status('PQ KEX unverified', 'warn'))
                 if r.get('fallback') == 'YES':
-                    fallback = color('Yes', 'plain')
+                    fallback = color.status('Yes', 'info')
                 else:
-                    fallback = color.status('Not proven' if r.get('fallback') == 'NOT_PROVEN' else 'Unknown', 'muted')
+                    fallback = color.status('Not proven' if r.get('fallback') == 'NOT_PROVEN' else 'Unknown', 'unknown')
                 outcome = report_forced_outcome(r, color)
                 if not d.get('complete'):
                     outcome += '\n' + color(report_wrap('Default: ' + report_short_error(r.get('diagnostic')), 32), 'warn')
                 # Wrap each individual diagnostic before applying ANSI.
                 detail_rows.append([color(report_endpoint(k)), color(r['address']),
-                                    color.status(report_wrap(group or '-', 25), 'good' if category in ('ML-KEM', 'SNTRUP') else 'warn' if category == 'CLASSICAL' else 'muted'),
+                                    color.status(report_wrap(group or '-', 25), 'good' if category in ('ML-KEM', 'SNTRUP') else 'warn' if category == 'CLASSICAL' else 'unknown'),
                                     signature, pq_groups, trust, fallback, outcome])
         report_table(detail_rows, ['Service', 'IP', 'Default KEX', 'Server signature', 'Confirmed PQ groups', 'Identity', 'Classic KEX', 'PQ probes'])
 
@@ -2704,7 +2712,7 @@ def print_security_report(results, pq_results, args):
         if notes:
             lines = []
             for level, text in notes:
-                tone = 'bad' if level in ('FAIL', 'HIGH', 'CRITICAL') else 'warn' if level in ('WARN', 'MEDIUM', 'LOW') else 'muted'
+                tone = 'bad' if level in ('FAIL', 'HIGH', 'CRITICAL') else 'warn' if level in ('WARN', 'MEDIUM', 'LOW') else 'info'
                 lines.append(color(report_wrap(f'{level}: {text}', width), tone))
             note_rows.append([color(report_endpoint(k)), '\n'.join(lines)])
     if note_rows:
