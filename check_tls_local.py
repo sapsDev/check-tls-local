@@ -7,7 +7,7 @@ result is sent to a third party.
 
 By default, the leaf certificate is also checked against the issuing CA's
 signed CRL and/or a signed OCSP response. CRL retrieval does not disclose the
-checked certificate; a direct OCSP request necessarily discloses its issuer
+checked certificate. A direct OCSP request necessarily discloses its issuer
 and serial number to the CA. Use --revocation off to disable these requests.
 
 Unless --testssl is supplied, the script maintains a versioned checkout of the
@@ -15,7 +15,7 @@ official testssl.sh 3.3dev branch in the user's cache. It checks for updates on
 every invocation, validates a new checkout, and activates it atomically.
 
 Version 2.6 combines certificate checks, testssl.sh, TLS and SSH key exchange
-tests and separate P-256 findings in German admin reports. No compulsory Python
+tests and separate P-256 findings in English admin reports. No compulsory Python
 dependencies outside the standard library. Optional cryptography >=42 constructs
 an independent local TLS trust path. Use --demo or --check-tools offline.
 The default exit policy is compatible with 2.5.2. Use --strict for reporting
@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCRIPT_VERSION = "2.6.0"
+SCRIPT_VERSION = "2.6.1"
 BASE_OPENSSL = "openssl"
 DEFAULT_USER_AGENT = f"check_tls_local/{SCRIPT_VERSION}"
 
@@ -1007,6 +1007,7 @@ def check_local(
     revocation_timeout: int,
     revocation_max_download_bytes: int,
     revocation_cache: RevocationCache,
+    skip_http: bool = False,
 ) -> LocalResult:
     result = LocalResult(host=host, port=port)
     if revocation_mode != "off":
@@ -1077,7 +1078,7 @@ def check_local(
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         result.errors.append(str(exc))
 
-    if result.verified:
+    if result.verified and not skip_http:
         result.http_detected = detect_http_service(
             host,
             port,
@@ -1704,200 +1705,244 @@ def load_hostnames(positional: list[str], filename: str | None) -> list[str]:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    class EndpointOption(argparse.Action):
+        """Remember explicit options, even if their value matches a default."""
+        def __call__(self, parser, namespace, values, option_string=None):
+            setattr(namespace, self.dest, values)
+            namespace.endpoint_option = option_string
+
     parser = argparse.ArgumentParser(
-        usage="%(prog)s [Optionen] [Host ...]",
-        description="HTTPS und SSH prüfen. Schnellstart ohne Netzwerk mit --demo oder --check-tools.",
-        epilog="Beispiel  %(prog)s --pqc-only --ssh -f webhosts --html bericht.html",
+        usage="%(prog)s [options] [host ...]",
+        description="Check direct TLS services and SSH. Try --demo or --check-tools offline.",
+        epilog="Example  %(prog)s --pqc-only --services https,pop3s,ssh -f hosts --html report.html",
         add_help=False,
     )
-    parser.add_argument('-h', '--help', action='help', help='Hilfe anzeigen')
+    parser.add_argument('-h', '--help', action='help', help='Show this help message and exit')
     parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {SCRIPT_VERSION}",
-        help='Versionsnummer anzeigen',
+        help='Show the version number and exit',
     )
     parser.add_argument(
         "--prepare-testssl",
         action="store_true",
-        help='testssl.sh bereitstellen und die aktive Version ausgeben',
+        help='Set up testssl.sh and show the active version',
     )
-    parser.add_argument("hostnames", nargs="*", help='Hostnamen oder IP-Adressen ohne Protokoll und Port')
-    parser.add_argument("-f", "--file", help='Eine Zieladresse je Zeile. Kommentare beginnen mit #')
-    parser.add_argument("-p", "--port", type=int, default=443, help='Port für HTTPS oder einen anderen TLS-Dienst (443)')
-    parser.add_argument("--timeout", type=int, default=5, help='Zeitlimit der Basisverbindung in Sekunden (5)')
-    parser.add_argument("--warn-days", type=int, default=30, help='Basisprüfung scheitert unter dieser Restlaufzeit in Tagen (30)')
-    parser.add_argument("--no-ping", action="store_true", help='Ping überspringen')
+    parser.add_argument("hostnames", nargs="*", help='Hostnames or IP addresses without a protocol or port')
+    parser.add_argument("-f", "--file", help='Read one target per line. Comments start with #')
+    parser.add_argument("--services", metavar="LIST", action="append", default=[],
+                        help="Check only the listed services on every host, e.g. https,https:8443,pop3s,ssh:2222. "
+                             "Defaults are https:443, pop3s:995, imaps:993, smtps:465, ldaps:636 and ssh:22. "
+                             "Use tls:PORT for other direct TLS services. Repeat as needed. No STARTTLS or login tests.")
+    parser.add_argument("-p", "--port", type=int, default=443, action=EndpointOption, help='Port for HTTPS or another TLS service (default 443)')
+    parser.add_argument("--timeout", type=int, default=5, help='Connection timeout for baseline checks in seconds (default 5)')
+    parser.add_argument("--warn-days", type=int, default=30, help='Fail the baseline check if the certificate has fewer than this many days left (default 30)')
+    parser.add_argument("--no-ping", action="store_true", help='Skip the ping check')
     parser.add_argument(
         "--revocation",
         choices=("off", "soft", "hard"),
         default="soft",
         help=(
-            'Widerruf prüfen. soft akzeptiert einen offenen Status, hard verlangt eine Bestätigung. off deaktiviert Anfragen beim Aussteller.'
+            'Check for revoked certificates. soft allows an unknown status, hard requires confirmation, and off skips requests to the issuer.'
         ),
     )
     parser.add_argument(
         "--revocation-timeout",
         type=int,
         default=10,
-        help='Zeitlimit je Anfrage beim Aussteller in Sekunden (10)',
+        help='Timeout per request to the issuer in seconds (default 10)',
     )
     parser.add_argument(
         "--revocation-max-download-mib",
         type=int,
         default=32,
-        help='Obergrenze in MiB je Abruf einer Sperrliste oder eines Zertifikats (32)',
+        help='Maximum size of each downloaded revocation list or certificate in MiB (default 32)',
     )
 
     parser.add_argument(
         "--tls-scan",
         choices=("off", "rating", "full"),
         default="rating",
-        help='testssl.sh für die Note (rating), vollständig (full) oder aus (off). Die lokale Basisprüfung bleibt aktiv.',
+        help='Use testssl.sh for grading (rating), run a full scan (full), or skip it (off). Local baseline checks still run.',
     )
     parser.add_argument(
         "--testssl",
         help=(
-            'Vorhandenes testssl.sh nutzen, automatischen Download auslassen'
+            'Use an existing testssl.sh installation and skip automatic downloads'
         ),
     )
     parser.add_argument(
         "--testssl-update",
         choices=("always", "daily", "never"),
         default="always",
-        help='Wann nach einer neuen Version suchen? Standard ist always.',
+        help='How often to check for testssl.sh updates (default always)',
     )
     parser.add_argument(
         "--testssl-branch",
         default=DEFAULT_TESTSSL_BRANCH,
-        help='Git-Zweig für testssl.sh (3.3dev)',
+        help='Git branch for testssl.sh (default 3.3dev)',
     )
     parser.add_argument(
         "--testssl-repository",
         default=DEFAULT_TESTSSL_REPOSITORY,
-        help='Git-Quelle des ausführbaren testssl.sh',
+        help='Git repository to download and run testssl.sh from',
     )
     parser.add_argument(
         "--testssl-cache-dir",
         default=str(default_testssl_cache_dir()),
-        help='Lokales Verzeichnis für testssl.sh',
+        help='Local cache directory for testssl.sh',
     )
     parser.add_argument(
         "--require-testssl-update",
         action="store_true",
         help=(
-            'Bei gescheiterter Aktualisierung abbrechen'
+            'Stop if the testssl.sh update fails'
         ),
     )
     parser.add_argument(
         "--scan-timeout",
         type=int,
         default=600,
-        help='Zeitlimit für testssl.sh je Host in Sekunden (600)',
+        help='Timeout for testssl.sh per host in seconds (default 600)',
     )
     parser.add_argument(
         "--min-grade",
         choices=tuple(GRADE_ORDER),
         default="A",
-        help='Erforderliche Mindestnote der Basisprüfung (A)',
+        help='Minimum grade for the baseline check (default A)',
     )
     parser.add_argument(
         "--fail-severity",
         choices=("MEDIUM", "HIGH", "CRITICAL"),
         default="HIGH",
-        help='Ab dieser Schwere scheitert die Basisprüfung (HIGH)',
+        help='Fail the baseline check for findings at or above this severity (default HIGH)',
     )
     parser.add_argument(
         "--one-address",
         action="store_true",
-        help='Nur die erste Adresse je Name prüfen. Standard sind alle aufgelösten Adressen.',
+        help='Check only the first address for each host. By default, check all resolved addresses.',
     )
     parser.add_argument(
         "--http-mode",
+        action=EndpointOption,
         choices=("auto", "yes", "no"),
         default="auto",
         help=(
-            'Webdienst erkennen (auto), HTTP-Prüfungen erzwingen (yes) oder andere TLS-Dienste prüfen (no)'
+            'Detect web services (auto), force HTTP checks (yes), or skip local HTTP detection (no)'
         ),
     )
     parser.add_argument(
         "--no-http",
         action="store_true",
-        help='Kurzform für --http-mode no',
+        help='Short for --http-mode no',
     )
     parser.add_argument(
         "--fail-on-scan-warning",
         action="store_true",
         help=(
-            'Bei relevanten Warnungen von testssl.sh die Basisprüfung als fehlgeschlagen werten'
+            'Fail the baseline check if testssl.sh reports a relevant warning'
         ),
     )
     parser.add_argument(
         "--details",
         choices=("errors", "all", "none"),
         default=None,
-        help='Terminal mit auffälligen Diensten (errors), allen Messwerten (all) oder nur der Übersicht (none)',
+        help='Show details for services that need attention (errors), all results (all), or just the overview (none)',
     )
     parser.add_argument(
         "--detail-severity",
         choices=("LOW", "MEDIUM", "HIGH", "CRITICAL"),
         default="MEDIUM",
-        help='Mindestschwere für die Befundliste (MEDIUM)',
+        help='Minimum severity for the findings list (default MEDIUM)',
     )
     parser.add_argument(
         "--max-details",
         type=int,
         default=40,
-        help='Maximale Anzahl der Detailbefunde je Host (40)',
+        help='Maximum number of detailed findings per host (default 40)',
     )
     parser.add_argument(
         "--keep-testssl-json",
         metavar="DIR",
-        help='Originalbericht von testssl.sh pro Host aufbewahren',
+        help='Keep the original testssl.sh report for each host',
     )
     parser.add_argument(
         "--json",
         metavar="FILE",
-        help='Maschinenlesbaren Bericht mit Messdaten und Bewertung speichern',
+        help='Save a machine-readable report with measurements and assessments',
     )
     parser.add_argument(
         "--progress",
         action="store_true",
-        help='Fortschritt je Host auf stderr ausgeben',
+        help='Write progress for each host to standard error',
     )
-    parser.add_argument("--pqc", choices=("off", "report", "require"), default="require", help='Post-Quanten-Austausch verlangen (require), nur melden (report) oder diese Tests samt P-256 abschalten (off)')
-    parser.add_argument("--pqc-policy", choices=("nist", "hybrid"), default="nist", help='nist verlangt ML-KEM, hybrid akzeptiert zusätzlich SNTRUP bei SSH. Dies ist keine Konformitätsprüfung.')
-    parser.add_argument("--ssh", action="store_true", help='Auch SSH für alle Ziele prüfen')
-    parser.add_argument("--ssh-only", action="store_true", help='Nur SSH prüfen')
-    parser.add_argument("--ssh-host", action="append", default=[], help='Zusätzlicher SSH-Host, mehrfach verwendbar')
-    parser.add_argument("--ssh-port", type=int, default=22, help='SSH-Port (22)')
-    parser.add_argument("--pqc-only", action="store_true", help='Nur Verbindungs- und Kryptoprüfungen, ohne testssl.sh und ohne Widerrufsanfragen')
-    parser.add_argument("--pqc-timeout", type=int, default=8, help='Zeitlimit pro Testverbindung in Sekunden (8)')
-    parser.add_argument("--pqc-openssl", default=None, help="OpenSSL für Zertifikate und TLS-Tests, auf dem Mac bevorzugt Homebrew openssl@3")
-    parser.add_argument("--pqc-ssh", default="ssh", help='OpenSSH-Client für die Prüfung, sonst ssh aus dem Suchpfad')
-    parser.add_argument("--pqc-ca-file", help='Eigene Stammzertifikate im PEM-Format für die TLS-Zusatzprüfung')
-    parser.add_argument("--pqc-known-hosts", help='Geprüfte known_hosts für SSH. Ohne Datei bleibt die Identität ungeprüft.')
-    parser.add_argument("--pqc-ssh-user", default="pqc-probe", help='Benutzername für die Prüfung ohne Anmeldedaten (pqc-probe)')
+    parser.add_argument("--pqc", choices=("off", "report", "require"), default="require", help='Require post-quantum key exchange (require), report results only (report), or skip these checks including P-256 (off)')
+    parser.add_argument("--pqc-policy", choices=("nist", "hybrid"), default="nist", help='nist requires ML-KEM. hybrid also accepts SNTRUP for SSH. These policies do not certify compliance.')
+    parser.add_argument("--ssh", action="store_true", help='Also check SSH for all targets')
+    parser.add_argument("--ssh-only", action="store_true", help='Check SSH only')
+    parser.add_argument("--ssh-host", action="append", default=[], help='Add an SSH target. Repeat for multiple hosts.')
+    parser.add_argument("--ssh-port", type=int, default=22, action=EndpointOption, help='SSH port (default 22)')
+    parser.add_argument("--pqc-only", action="store_true", help='Run only connection and cryptography checks. Skip testssl.sh and revocation requests.')
+    parser.add_argument("--pqc-timeout", type=int, default=8, help='Timeout per test connection in seconds (default 8)')
+    parser.add_argument("--pqc-openssl", default=None, help="OpenSSL executable for certificate and TLS checks. On macOS, the default favors Homebrew openssl@3.")
+    parser.add_argument("--pqc-ssh", default="ssh", help='OpenSSH client for these checks (default ssh from PATH)')
+    parser.add_argument("--pqc-ca-file", help='PEM file with trusted roots for the additional TLS checks')
+    parser.add_argument("--pqc-known-hosts", help='Trusted known_hosts file for SSH. Without it, the server identity remains unverified.')
+    parser.add_argument("--pqc-ssh-user", default="pqc-probe", help='Username for SSH checks without credentials (default pqc-probe)')
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
-                        help='Farben automatisch, immer oder nie verwenden. auto berücksichtigt NO_COLOR.')
+                        help='Use color automatically, always, or never. The auto setting respects NO_COLOR.')
     parser.add_argument("--no-color", dest="color", action="store_const", const="never",
-                        help='Farben abschalten')
+                        help='Disable color')
     parser.add_argument("--palette", choices=("vivid", "light", "ansi"), default="vivid",
-                        help='Kräftige Farben auf dunklem Grund (vivid), hellem Grund (light) oder reine ANSI-Farben')
+                        help='Use vivid colors on dark backgrounds (vivid), colors for light backgrounds (light), or standard ANSI colors (ansi)')
     parser.add_argument("--sort", choices=("input", "attention"), default="input",
-                        help='Reihenfolge der Eingabe (input) oder wichtigste Befunde zuerst (attention)')
+                        help='Keep the input order (input) or show the most important findings first (attention)')
     parser.add_argument("--raw-details", action="store_true",
-                        help='Zusätzlich die unverarbeiteten Messdaten ausgeben')
-    parser.add_argument("--from-json", metavar="DATEI", help="Gespeicherten 2.6.0-Lauf offline mit anderer Tabellenauswahl anzeigen")
-    parser.add_argument("--tables", metavar="LISTE", action="append", default=[],
-                        help="Detailtabellen in dieser Reihenfolge, etwa pq,p256,cert. Mehrfach möglich. Standard bei Auswahl sind alle Dienste.")
-    parser.add_argument("--list-tables", action="store_true", help="Tabellennamen und Bedeutung ohne Netztest anzeigen")
-    parser.add_argument("--html", metavar="DATEI", help="Lokaler HTML-Bericht ohne externe Inhalte")
-    parser.add_argument("--width", type=int, help="Terminalbreite in Zeichen, 60 bis 210")
-    parser.add_argument("--demo", action="store_true", help="Beispielausgabe mit erfundenen Daten ohne Netzverbindung")
-    parser.add_argument("--check-tools", action="store_true", help="Lokale Werkzeuge und unterstützte Verfahren ohne Netztest anzeigen")
-    parser.add_argument("--strict", action="store_true", help="Auch bei Handlungsbedarf, geplanten Änderungen oder offenen Prüfungen mit 1 enden")
+                        help='Also show the raw measurements')
+    parser.add_argument("--from-json", metavar="FILE", help="View a saved 2.6.0 or 2.6.1 report offline and choose which tables to show")
+    parser.add_argument("--tables", metavar="LIST", action="append", default=[],
+                        help="Show detail tables in the given order, such as pq,p256,cert. Repeat as needed. Selected tables include all services by default.")
+    parser.add_argument("--list-tables", action="store_true", help="List table names and descriptions offline")
+    parser.add_argument("--html", metavar="FILE", help="Save a local HTML report with no external resources")
+    parser.add_argument("--width", type=int, help="Terminal width in characters, from 60 to 210")
+    parser.add_argument("--demo", action="store_true", help="Show a sample report with fictional data offline")
+    parser.add_argument("--check-tools", action="store_true", help="Show local tools and supported algorithms offline")
+    parser.add_argument("--strict", action="store_true", help="Also exit with code 1 if a service needs action, a planned change, or further checks")
     return parser
+
+
+def parse_services(args, parser):
+    """Return an ordered mapping of port to service label before any network I/O."""
+    if not args.services:
+        return {}
+    conflicts = ('ssh', 'ssh_only', 'ssh_host', 'no_http', 'prepare_testssl',
+                 'demo', 'list_tables', 'check_tools', 'from_json')
+    option = getattr(args, 'endpoint_option', None) or next(
+        ('--' + name.replace('_', '-') for name in conflicts if getattr(args, name)), None)
+    if option:
+        parser.error(f"--services cannot be combined with {option}")
+    defaults = {'HTTPS': 443, 'POP3S': 995, 'IMAPS': 993, 'SMTPS': 465,
+                'LDAPS': 636, 'SSH': 22, 'TLS': None}
+    services = {}
+    for group in args.services:
+        for item in group.split(','):
+            label, sep, value = item.strip().upper().partition(':')
+            if label not in defaults:
+                parser.error(f"invalid --services entry {item!r}. Choose https, pop3s, imaps, smtps, ldaps, ssh or tls:PORT. STARTTLS is not supported.")
+            if not sep and defaults[label] is None:
+                parser.error("generic TLS needs a port, e.g. --services tls:8443")
+            if sep and not re.fullmatch(r'[0-9]{1,5}', value):
+                parser.error(f"invalid port in --services entry {item!r}. Use a number from 1 to 65535.")
+            port = int(value) if sep else defaults[label]
+            if not 1 <= port <= 65535:
+                parser.error(f"port out of range in --services entry {item!r}. Use 1 to 65535.")
+            if port in services and services[port] != label:
+                parser.error(f"--services assigns both {services[port]} and {label} to port {port}")
+            services[port] = label
+    if 'SSH' in services.values() and args.pqc == 'off':
+        parser.error("SSH checks require --pqc report or --pqc require")
+    return services
 
 
 def validate_args(
@@ -2556,7 +2601,9 @@ def report_short_error(text):
 
 # Evidence, operator guidance and process exit codes are separate on purpose.
 # The same assessment feeds terminal, HTML and JSON. No score is a security guarantee.
-STATUS_ORDER = ('HANDELN', 'OFFEN', 'PLANEN', 'OK')
+
+
+STATUS_ORDER = ('ACTION', 'UNKNOWN', 'PLAN', 'OK')
 STATUS_TONE = dict(zip(STATUS_ORDER, ('bad', 'unknown', 'warn', 'good')))
 POLICY_DATE = "2026-12-16"
 
@@ -2590,25 +2637,25 @@ def read_clients(args, tls, ssh):
     def identify(name, path, flag):
         rc, out, err = pq_command([path, flag], args.pqc_timeout)
         version = plain_text(out.strip().splitlines()[0]) if out.strip() else ''
-        labels.append(f'{name}  {path}  ·  {version if rc == 0 else "nicht aufrufbar"}')
+        labels.append(f'{name}  {path}  ·  {version if rc == 0 else 'unavailable'}')
     if tls:
         path = args.pqc_openssl
         identify('TLS', path, 'version')
         caps['tls_groups'] = pq_list([path, 'list', '-tls1_3', '-tls-groups'], args.pqc_timeout)
         caps['tls_sigs'] = pq_list([path, 'list', '-tls-signature-algorithms'], args.pqc_timeout)
         names = [n for n in TLS_PQ_GROUPS if n.lower() in caps['tls_groups']]
-        labels.append('TLS · lokal testbar  ' + (', '.join(names) or 'keine bekannte PQ-Gruppe erkannt'))
+        labels.append('TLS · Local PQ groups  ' + (', '.join(names) or 'no supported PQ group found'))
         sigs = [n for n in TLS_PQ_SIGS if n in caps['tls_sigs']]
-        labels.append('TLS · PQ-Signaturen  ' + (', '.join(sigs) or 'keine erkannt'))
+        labels.append('TLS · PQ signatures  ' + (', '.join(sigs) or 'none detected'))
     if ssh:
         path = args.pqc_ssh
         identify('SSH', path, '-V')
         caps['ssh_kex'] = pq_list([path, '-Q', 'kex'], args.pqc_timeout)
         caps['ssh_keys'] = pq_list([path, '-Q', 'HostKeyAlgorithms'], args.pqc_timeout)
         names = [n for n in SSH_PQ_KEX if n in caps['ssh_kex']]
-        labels.append('SSH · lokal testbar  ' + (', '.join(names) or 'kein bekanntes PQ-Verfahren erkannt'))
+        labels.append('SSH · Local PQ exchanges  ' + (', '.join(names) or 'no supported PQ exchange found'))
         sigs = [n for n in SSH_PQ_SIGS if n in caps['ssh_keys']]
-        labels.append('SSH · PQ-Hostschlüssel  ' + (', '.join(sigs) or 'keine erkannt'))
+        labels.append('SSH · PQ host keys  ' + (', '.join(sigs) or 'none detected'))
     return caps, labels
 
 
@@ -2624,62 +2671,62 @@ def baseline_report(result, args, issues):
     def note(*fields):
         add_issue(issues, *fields)
     if not local.dns:
-        note(1, 'unknown', 'DNS', 'Name nicht aufgelöst', 'DNS-Eintrag und Resolver prüfen.')
-        return [['Namensauflösung', 'fehlgeschlagen']]
-    rows = [['Adressen', ', '.join(local.addresses) or 'offen']]
+        note(1, 'unknown', 'DNS', 'Name resolution failed', 'Check the DNS record and resolver.')
+        return [['Name resolution', 'failed']]
+    rows = [['Addresses', ', '.join(local.addresses) or 'unknown']]
     if local.cname != '-':
         rows.append(['Alias', local.cname])
     if not local.tcp:
-        note(2, 'unknown', 'TCP', 'Port nicht erreichbar', 'Listener, Firewall und Netzweg prüfen.')
-        return rows + [['TCP', f'Port {local.port} nicht erreichbar']]
+        note(2, 'unknown', 'TCP', 'Port unreachable', 'Check the listener, firewall, and network path.')
+        return rows + [['TCP', f'Port {local.port} unreachable']]
     if local.revocation.status == REVOCATION_REVOKED:
-        note(0, 'bad', 'REVOKED', 'Zertifikat widerrufen', 'Zertifikat sofort ersetzen und Ursache klären.')
+        note(0, 'bad', 'REVOKED', 'Certificate revoked', 'Replace the certificate immediately and investigate the cause.')
     if not local.date_valid and local.not_after != '-':
-        note(0, 'bad', 'VALIDITY', 'Zertifikat außerhalb der Gültigkeit', 'Uhrzeit und Gültigkeit prüfen, Zertifikat ersetzen.')
+        note(0, 'bad', 'VALIDITY', 'Certificate outside its validity period', 'Check the clock and validity dates. Replace the certificate if necessary.')
     if not local.verified:
         if any('certificate verification failed' in e for e in local.errors):
-            note(1, 'bad', 'CERT', 'Zertifikatsprüfung fehlgeschlagen', 'Namen, Zertifikatskette und lokale Vertrauensanker prüfen.')
+            note(1, 'bad', 'CERT', 'Certificate verification failed', 'Check the hostname, certificate chain, and local trust anchors.')
         else:
-            note(2, 'unknown', 'BASE_HANDSHAKE', 'Basisverbindung fehlgeschlagen', 'TLS-Dienst und Diagnose des Python-Clients prüfen.')
+            note(2, 'unknown', 'BASE_HANDSHAKE', 'Baseline connection failed', 'Check the TLS service and Python client diagnostics.')
     if local.days_left is not None and 0 <= local.days_left < args.warn_days:
-        note(4, 'bad', 'EXPIRY', f'Zertifikat läuft in {local.days_left} Tagen ab', 'Erneuerung und Auslieferung prüfen.')
+        note(4, 'bad', 'EXPIRY', f'Certificate expires in {local.days_left} days', 'Check certificate renewal and deployment.')
     elif local.days_left is not None and args.warn_days <= local.days_left < 2 * args.warn_days:
-        note(25, 'warn', 'RENEW_SOON', f'Zertifikat läuft in {local.days_left} Tagen ab', 'Nächste automatische Erneuerung prüfen.')
+        note(25, 'warn', 'RENEW_SOON', f'Certificate expires in {local.days_left} days', 'Check the next scheduled renewal.')
     if local.not_after == '-' and local.verified:
-        note(8, 'unknown', 'CERT_READ', 'Zertifikat nicht ausgelesen', 'OpenSSL und Zertifikatsausgabe prüfen.')
+        note(8, 'unknown', 'CERT_READ', 'Could not read certificate', 'Check OpenSSL and the certificate output.')
     if args.revocation != 'off' and local.revocation.status not in ('GOOD', 'REVOKED'):
         note(27, 'unknown' if args.revocation == 'hard' else 'warn', 'REVOCATION',
-             'Widerrufsstatus offen', 'Antwort der Zertifizierungsstelle und Erreichbarkeit der Sperrliste prüfen.')
-    rev = {'GOOD': 'Kein Widerruf gemeldet', 'OFF': 'Ausgeschaltet', 'REVOKED': 'Widerrufen'}.get(local.revocation.status, 'Offen')
-    rows.extend([['Basisprüfung', 'Bestanden' if result.passed else 'Nicht bestanden'],
-                 ['Webdienst', 'HTTP erkannt' if local.http_detected else 'HTTP nicht nachgewiesen'],
-                 ['TLS mit Python', f'{local.tls_version}  {local.cipher}'],
-                 ['Zertifikat bis', local.not_after + (f' ({local.days_left} Tage)' if local.days_left is not None else '')],
-                 ['Aussteller', local.issuer], ['Widerruf', rev]])
+             'Revocation status unknown', 'Check the issuer response and access to the revocation list.')
+    rev = {'GOOD': 'No revocation reported', 'OFF': 'Off', 'REVOKED': 'Revoked'}.get(local.revocation.status, 'Unknown')
+    rows.extend([['Baseline', 'Passed' if result.passed else 'Failed'],
+                 ['Web service', 'Not tested' if local.http_detected is None else 'HTTP detected' if local.http_detected else 'HTTP unconfirmed'],
+                 ['Python TLS', f'{local.tls_version}  {local.cipher}'],
+                 ['Certificate expires', local.not_after + (f' ({local.days_left} days)' if local.days_left is not None else '')],
+                 ['Issuer', local.issuer], ['Revocation', rev]])
     if scan:
-        rows.append(['testssl.sh', f'Note {scan.worst_grade} · schwerster Befund {scan.worst_severity}'])
+        rows.append(['testssl.sh', f'Grade {scan.worst_grade} · worst finding {scan.worst_severity}'])
         if scan.scan_error:
-            rows.append(['Diagnose', plain_text(scan.scan_error)])
-            note(10, 'unknown', 'ENGINE', 'testssl.sh unvollständig', 'Lokale Installation und Zeitlimit prüfen.')
+            rows.append(['Diagnostic', plain_text(scan.scan_error)])
+            note(10, 'unknown', 'ENGINE', 'Incomplete testssl.sh scan', 'Check the local installation and timeout.')
         elif not grade_meets_minimum(scan.worst_grade, args.min_grade):
-            note(7, 'bad', 'GRADE', f'Note {scan.worst_grade} unter {args.min_grade}', 'Abwertungen von testssl.sh bearbeiten.')
+            note(7, 'bad', 'GRADE', f'Grade {scan.worst_grade} below {args.min_grade}', 'Review testssl.sh grade deductions.')
         if severity_at_least(scan.worst_severity, args.fail_severity):
-            note(3, 'bad', 'FINDING', 'Schwerer Befund von testssl.sh', 'Betroffene TLS-Einstellung in den Details prüfen.')
+            note(3, 'bad', 'FINDING', 'High-severity testssl.sh finding', 'Check the affected TLS setting in the details.')
         elif any(severity_at_least(f.severity, args.detail_severity) for f in scan.security_findings):
-            note(30, 'warn', 'FINDING_REVIEW', 'Hinweise von testssl.sh', 'Sicherheitsbefunde nach Schwere priorisieren.')
+            note(30, 'warn', 'FINDING_REVIEW', 'Findings from testssl.sh', 'Address the most severe findings first.')
         if scan.scanner_warnings:
             note(31, 'unknown' if args.fail_on_scan_warning else 'warn', 'ENGINE_WARN',
-                 'Einzelne Tests unvollständig', 'Hinweise von testssl.sh prüfen.')
-        rows.extend(['Hinweis', plain_text(w)] for w in (scan.grade_reasons + scan.grade_warnings)[:args.max_details])
+                 'Some checks incomplete', 'Review testssl.sh warnings.')
+        rows.extend(['Note', plain_text(w)] for w in (scan.grade_reasons + scan.grade_warnings)[:args.max_details])
         findings = sorted([f for f in scan.security_findings if severity_at_least(f.severity, args.detail_severity)
                            or severity_at_least(f.severity, args.fail_severity)], key=finding_sort_key)
         for f in (findings + scan.scanner_warnings)[:args.max_details]:
             rows.append([f.severity + ' ' + plain_text(f.identifier), plain_text(f.text + ' ' + f.cve)])
         if len(findings + scan.scanner_warnings) > args.max_details:
-            rows.append(['Weitere Befunde', 'Siehe JSON oder --max-details erhöhen'])
-    rows.extend(['Diagnose', plain_text(s)] for s in dict.fromkeys(local.errors))
+            rows.append(['More findings', 'See JSON or increase --max-details'])
+    rows.extend(['Diagnostic', plain_text(s)] for s in dict.fromkeys(local.errors))
     if not result.passed and not any(i['tone'] in ('bad', 'unknown') for i in issues):
-        note(8, 'unknown', 'BASE', 'Basisprüfung unvollständig', 'Fehler der Basisprüfung in den Details nachlesen.')
+        note(8, 'unknown', 'BASE', 'Baseline incomplete', 'Review the baseline errors in the details.')
     return rows
 
 
@@ -2689,7 +2736,7 @@ def describe_key(cert):
         return cert['curve']
     if 'rsa' in algo.lower():
         return 'RSA ' + str(cert.get('bits') or '?')
-    return algo or 'Schlüssel unbekannt'
+    return algo or 'Unknown key'
 
 
 def cert_evidence(r, note, fields):
@@ -2725,31 +2772,31 @@ def cert_evidence(r, note, fields):
                 leaf = True
             elif c.get('is_ca') is True:
                 ca_path = True
-    scope = 'lokal geprüft' if verified else 'nur gesendete Zertifikate'
+    scope = 'locally verified' if verified else 'server-supplied certificates only'
     if default.get('complete'):
-        fields.append(['Zertifikatspfad', scope + (' · ' + str(path.get('trust_source', '')) if verified else ' · Vertrauensanker offen')])
+        fields.append(['Certificate path', scope + (' · ' + str(path.get('trust_source', '')) if verified else ' · trust anchor unknown')])
     if path.get('diagnostic') and path.get('status') == 'failed':
-        fields.append(['Pfaddiagnose', plain_text(path['diagnostic'])])
+        fields.append(['Path diagnostic', plain_text(path['diagnostic'])])
     if verified:
-        fields.append(['Lokaler Pfad', ' → '.join(describe_key(c) for c in verified)])
+        fields.append(['Local path', ' → '.join(describe_key(c) for c in verified)])
     for c in sent:
-        role = {'leaf': 'Server', 'intermediate': 'Zwischenstelle', 'root': 'Wurzelkandidat',
-                'additional': 'Zusatz'}.get(c.get('role'), 'Unbekannt')
-        fields.append([role + ' · gesendet', describe_key(c) + ' · ' + (c.get('subject') or 'Name offen')])
+        role = {'leaf': 'Server', 'intermediate': 'Intermediate', 'root': 'Possible root',
+                'additional': 'Additional'}.get(c.get('role'), 'Unknown')
+        fields.append([role + ' · sent', describe_key(c) + ' · ' + (c.get('subject') or 'Name unknown')])
     if verified and len(verified) > 1:
-        fields.append(['Vertrauensanker', describe_key(verified[-1]) + ' · ' + verified[-1].get('subject','')])
+        fields.append(['Trust anchor', describe_key(verified[-1]) + ' · ' + verified[-1].get('subject','')])
     if ca_path or ca_sent:
         note(5, 'bad' if ca_path else 'warn', 'P256_CA' if ca_path else 'P256_CA_SENT',
-             'P-256 bei einer Zertifizierungsstelle' if ca_path else 'P-256 im mitgesendeten Ausstellerzertifikat',
-             'Zertifikatskette prüfen. Für öffentliche Chrome-Pfade ab 15.03.2027 Ersatz ohne P-256 bei Ausstellern einplanen.')
+             'P-256 CA key in the verified path' if ca_path else 'P-256 issuer certificate sent by server',
+             'Check the chain with your certificate authority. Plan a chain with no P-256 issuer keys.')
     if leaf:
-        note(6, 'bad', 'P256_LEAF', 'Server nutzt einen P-256-Schlüssel',
-             'Neuen Serverschlüssel erzeugen, etwa P-384, Zertifikat neu ausstellen und ausrollen.')
+        note(6, 'bad', 'P256_LEAF', 'Server uses a P-256 key',
+             'Generate a new server key such as P-384, then reissue and deploy the certificate.')
     incomplete = (not verified or any(not c.get('public_key') or
                   ('ecpublickey' in c.get('public_key', '').lower() and not c.get('curve')) for c in verified))
     if incomplete and default.get('complete'):
-        note(28, 'unknown', 'CHAIN_LIMIT', 'Zertifikatspfad nur teilweise beurteilbar',
-             'Für die vollständige lokale Pfadprüfung Python-Paket cryptography und Vertrauensanker prüfen.')
+        note(28, 'unknown', 'CHAIN_LIMIT', 'Certificate path only partially checked',
+             'Check the Python cryptography package and local root certificates.')
     return leaf, ca_path or ca_sent, incomplete
 
 
@@ -2772,113 +2819,113 @@ def assess_address(r, args, issues):
         return any(pq_category(r['protocol'], g) in ('ML-KEM', 'SNTRUP') for g in seq)
     policy_group = 'X25519MLKEM768' if tls else 'mlkem768x25519-sha256'
     if ip == '-':
-        note(1, 'unknown', 'DNS', 'Name nicht aufgelöst', 'DNS-Eintrag und Resolver prüfen.')
+        note(1, 'unknown', 'DNS', 'Name resolution failed', 'Check the DNS record and resolver.')
     elif not done:
         if not tls and re.search('host key verification failed|identification has changed', diag, re.I):
-            note(0, 'bad', 'SSH_TRUST', 'SSH-Hostschlüssel nicht bestätigt',
-                 'Fingerabdruck über einen unabhängigen Kanal mit known_hosts vergleichen.')
+            note(0, 'bad', 'SSH_TRUST', 'SSH host key verification failed',
+                 'Verify the fingerprint over an independent channel and compare it with known_hosts.')
         elif re.search(r'no such file|permission denied.*openssl|unknown option|unsupported option', diag, re.I):
-            note(1, 'unknown', 'TOOL', 'Prüfprogramm nicht nutzbar', 'Mit --check-tools den lokalen Client prüfen.')
+            note(1, 'unknown', 'TOOL', 'Test client unavailable', 'Check the local client with --check-tools.')
         elif 'connection refused' in diag.lower() or 'errno=111' in diag.lower():
-            note(2, 'unknown', 'TCP', 'Port nicht erreichbar', 'Listener, Firewall und Netzweg prüfen.')
+            note(2, 'unknown', 'TCP', 'Port unreachable', 'Check the listener, firewall, and network path.')
         elif 'timeout' in diag.lower() or 'timed out' in diag.lower():
-            note(2, 'unknown', 'TIMEOUT', 'Zeitlimit erreicht', 'Netzweg prüfen und mit längerem --pqc-timeout wiederholen.')
+            note(2, 'unknown', 'TIMEOUT', 'Connection timed out', 'Check the network path and retry with a longer --pqc-timeout.')
         else:
-            note(2, 'unknown', 'DEFAULT', 'Standardverbindung fehlgeschlagen',
-                 'Dienst, Port und Verfahren beider Seiten prüfen.')
+            note(2, 'unknown', 'DEFAULT', 'Default handshake failed',
+                 'Check the service, port, and algorithms on both ends.')
     elif not d.get('verified'):
         if not tls and not args.pqc_known_hosts:
-            note(9, 'unknown', 'SSH_UNPINNED', 'SSH-Identität ungeprüft',
-                 'Mit --pqc-known-hosts und einer geprüften known_hosts wiederholen.')
+            note(9, 'unknown', 'SSH_UNPINNED', 'SSH identity unverified',
+                 'Retry with --pqc-known-hosts and a trusted known_hosts file.')
         else:
-            note(1, 'bad', 'IDENTITY', 'Serveridentität nicht bestätigt',
-                 'Namen, Zertifikatskette und Vertrauensanker des Prüfclients prüfen.' if tls else
-                 'Hostschlüssel unabhängig prüfen und mit known_hosts vergleichen.')
+            note(1, 'bad', 'IDENTITY', 'Server identity unverified',
+                 'Check the hostname, chain, and root certificates trusted by this client.' if tls else
+                 'Verify the host key independently and compare it with known_hosts.')
     if good:
-        possible = ('Ja', 'good')
+        possible = ('Yes', 'good')
         if not r['passed']:
-            note(13, 'warn', 'POLICY', 'PQ belegt, Vorgabe ML-KEM offen',
-                 'ML-KEM zusätzlich ermöglichen und testen. Der alternative Austausch SNTRUP erfüllt die gewählte Vorgabe nicht.')
+            note(13, 'warn', 'POLICY', 'PQ confirmed, ML-KEM unconfirmed',
+                 'Enable and test ML-KEM. SNTRUP alone does not meet the selected policy.')
         if not r.get('pq_identity_verified') and done and d.get('verified'):
-            note(2, 'bad', 'PQ_TRUST', 'Identität beim PQ-Test unbestätigt',
-                 'Zertifikat oder Hostschlüssel genau dieser Verbindung prüfen.')
+            note(2, 'bad', 'PQ_TRUST', 'Identity unverified on the PQ connection',
+                 'Check the certificate or host key for that specific connection.')
         elif r['passed'] and not r.get('policy_identity_verified') and r.get('pq_identity_verified'):
-            note(2, 'bad', 'POLICY_TRUST', 'Identität nur für anderes Verfahren bestätigt',
-                 'Identität erneut mit dem vorgeschriebenen Verfahren prüfen.')
+            note(2, 'bad', 'POLICY_TRUST', 'Identity verified only with another algorithm',
+                 'Verify identity again using the required algorithm.')
         if default == 'CLASSICAL':
-            note(12, 'warn', 'DEFAULT_CLASSIC', 'PQ möglich, Standard bleibt klassisch',
-                 'Reihenfolge der Gruppen auf Client und Server prüfen. Ziel ist ' + policy_group + '.')
+            note(12, 'warn', 'DEFAULT_CLASSIC', 'PQ available, classical by default',
+                 'Check group preferences on both ends. Aim for ' + policy_group + '.')
     elif has_pq(offer):
-        possible = ('Angebot', 'unknown')
-        note(11, 'unknown', 'OFFER', 'Server nennt PQ, Verbindung unbelegt',
-             'Angebot und lokale Fähigkeiten mit --check-tools vergleichen, dann erneut testen.')
+        possible = ('Offered', 'unknown')
+        note(11, 'unknown', 'OFFER', 'Server advertises PQ, handshake unconfirmed',
+             'Compare the offer with local capabilities using --check-tools, then retry.')
     elif not done:
-        possible = ('Offen', 'unknown')
+        possible = ('Unknown', 'unknown')
     elif not client:
-        possible = ('Offen', 'unknown')
-        note(8, 'unknown', 'CLIENT', 'Prüfclient kann PQ nicht testen',
-             'Mit --check-tools und ' + ('--pqc-openssl' if tls else '--pqc-ssh') + ' einen geeigneten Client wählen.')
+        possible = ('Unknown', 'unknown')
+        note(8, 'unknown', 'CLIENT', 'Local client cannot test PQ',
+             'Use --check-tools and ' + ('--pqc-openssl' if tls else '--pqc-ssh') + ' to select a suitable client.')
     elif not offer and (not forced or any(
             pq_is_transport_error(p) or not re.search(
                 r'alert (?:number )?\d+|handshake failure|no matching|no shared|protocol version|unsupported protocol',
                 p.get('diagnostic', ''), re.I) for p in forced.values())):
-        possible = ('Offen', 'unknown')
-        note(11, 'unknown', 'INCONCLUSIVE', 'PQ-Test ohne belastbare Antwort',
-             'Zeitlimit, Verbindungsfehler und lokale Unterstützung prüfen. Test wiederholen.')
+        possible = ('Unknown', 'unknown')
+        note(11, 'unknown', 'INCONCLUSIVE', 'Inconclusive PQ test',
+             'Check timeouts, connectivity, and local support. Repeat the test.')
     else:
-        possible = ('Kein Beleg', 'warn')
-        note(14, 'warn', 'NO_PQ', 'Kein PQ-Austausch nachgewiesen',
-             ('Am TLS-Endpunkt TLS 1.3 und die Gruppe X25519MLKEM768 prüfen.' if tls else
-              'OpenSSH-Version und KexAlgorithms für mlkem768x25519-sha256 prüfen.'))
+        possible = ('Unproven', 'warn')
+        note(14, 'warn', 'NO_PQ', 'No PQ exchange confirmed',
+             ('Check TLS 1.3 and the X25519MLKEM768 group on the TLS endpoint.' if tls else
+              'Check the OpenSSH version and KexAlgorithms for mlkem768x25519-sha256.'))
     if default in ('ML-KEM', 'SNTRUP'):
         standard = ('PQ', 'good')
     elif default == 'CLASSICAL':
-        standard = ('Klassisch', 'warn')
+        standard = ('Classical', 'warn')
     else:
-        standard = ('Offen', 'unknown')
+        standard = ('Unknown', 'unknown')
         if done:
-            note(15, 'unknown', 'DEFAULT_GROUP', 'Austausch nicht erkannt', 'Ausgabe des Prüfclients in den Rohdaten prüfen.')
+            note(15, 'unknown', 'DEFAULT_GROUP', 'Unknown key exchange', 'Check the raw test client output.')
     if not done and not tls and re.search('host key verification failed|identification has changed', diag, re.I):
-        identity = ('Fehler', 'bad')
+        identity = ('Failed', 'bad')
     elif not done:
-        identity = ('Offen', 'unknown')
+        identity = ('Unknown', 'unknown')
     elif d.get('verified'):
-        identity = ('Geprüft', 'good')
+        identity = ('Verified', 'good')
     elif not tls and not args.pqc_known_hosts:
-        identity = ('Ungeprüft', 'unknown')
+        identity = ('Unverified', 'unknown')
     else:
-        identity = ('Fehler', 'bad')
-    fields = [['Identität im Standardtest', identity[0]],
-              ['Standard', (d.get('protocol') or r['protocol']) + ' · ' + (group or 'Verfahren offen') if done else 'Verbindung fehlgeschlagen'],
-              ['Server-Signatur', sig or 'offen'],
-              ['PQ bestätigt', ', '.join(good) or possible[0]],
-              ['PQ mit Identitätsprüfung', ', '.join(r.get('verified_groups', [])) or 'nicht belegt'],
-              ['PQ-Vorgabe', 'erfüllt' if r['passed'] else 'nicht nachgewiesen'],
-              ['Klassische Verbindung', 'möglich' if r.get('fallback') == 'YES' else 'nicht nachgewiesen']]
+        identity = ('Failed', 'bad')
+    fields = [['Identity on default connection', identity[0]],
+              ['Default', (d.get('protocol') or r['protocol']) + ' · ' + (group or 'unknown algorithm') if done else 'Connection failed'],
+              ['Server signature', sig or 'unknown'],
+              ['Confirmed PQ', ', '.join(good) or possible[0]],
+              ['PQ with verified identity', ', '.join(r.get('verified_groups', [])) or 'unproven'],
+              ['PQ policy', 'met' if r['passed'] else 'unproven'],
+              ['Classical connection', 'possible' if r.get('fallback') == 'YES' else 'unproven']]
     if not tls and d.get('fingerprint'):
-        fields.append(['SSH-Fingerabdruck', d['fingerprint']])
+        fields.append(['SSH fingerprint', d['fingerprint']])
     if done and r.get('authentication') == 'CLASSICAL_OBSERVED':
-        fields.append(['Serveridentität', 'Klassische Signatur beobachtet. PQ schützt hier höchstens den Schlüsselaustausch.'])
+        fields.append(['Server identity', 'Classical signature observed. PQ protection can only apply to key exchange here.'])
     if r.get('pq_auth_probe') and r['pq_auth_probe'].get('complete') and pq_is_signature(r['pq_auth_probe'].get('signature','')):
-        fields.append(['PQ-Signatur im Test', r['pq_auth_probe']['signature'] + ' · Vertrauenskette separat bewerten'])
+        fields.append(['PQ signature test', r['pq_auth_probe']['signature'] + ' · check the trust chain separately'])
     if diag:
         message = report_short_error(diag)
-        fields.append(['Diagnose', {'timeout':'Zeitüberschreitung','connection refused':'Verbindung abgelehnt',
-                      'no route to host':'Kein Netzweg','network unreachable':'Netz nicht erreichbar',
-                      'host key verification failed':'SSH-Hostschlüssel nicht bestätigt',
-                      'certificate verification error':'Zertifikat nicht bestätigt'}.get(message, plain_text(message))])
+        fields.append(['Diagnostic', {'timeout':'Timeout','connection refused':'Connection refused',
+                      'no route to host':'No route to host','network unreachable':'Network unreachable',
+                      'host key verification failed':'SSH host key verification failed',
+                      'certificate verification error':'Certificate unverified'}.get(message, plain_text(message))])
     if forced:
         counts = {}
         for g,p in forced.items():
             if not p['complete'] or (p.get('group') or '').lower() != g.lower():
                 reason = report_short_error(p.get('diagnostic', ''))
                 counts[reason] = counts.get(reason, 0) + 1
-        fields.append(['Erzwungene PQ-Tests', f'{len(forced)-sum(counts.values())}/{len(forced)} erfolgreich' +
+        fields.append(['Forced PQ tests', f'{len(forced)-sum(counts.values())}/{len(forced)} succeeded' +
                        ''.join(f' · {n}× {reason}' for reason,n in counts.items())])
     kex, key = r.get('p256_kex', 'UNKNOWN'), r.get('p256_hostkey', 'UNKNOWN')
-    names = {'DEFAULT': 'im Standard', 'CONFIRMED': 'im Zusatztest bestätigt', 'OFFERED': 'nur angeboten',
-             'NOT_PROVEN': 'nicht nachgewiesen', 'UNKNOWN': 'offen'}
-    fields.append(['P-256 · Austausch', names[kex]])
+    names = {'DEFAULT': 'by default', 'CONFIRMED': 'confirmed in a separate test', 'OFFERED': 'advertised only',
+             'NOT_PROVEN': 'unproven', 'UNKNOWN': 'unknown'}
+    fields.append(['P-256 · Key exchange', names[kex]])
     parts, severity = [], 'info'
     if tls:
         leaf, issuer, incomplete = cert_evidence(r, note, fields)
@@ -2891,23 +2938,23 @@ def assess_address(r, args, issues):
             versions = list(dict.fromkeys(p.get('protocol') for p in trials if p.get('complete') and
                                           pq_is_p256_group(p.get('group')) and p.get('protocol')))
             if versions:
-                fields.append(['P-256 · bestätigt mit', ', '.join(versions)])
+                fields.append(['P-256 · Confirmed with', ', '.join(versions)])
     else:
         incomplete = key == 'UNKNOWN'
-        fields.append(['P-256 · Hostschlüssel', names[key]])
+        fields.append(['P-256 · Host key', names[key]])
         if key in ('DEFAULT','CONFIRMED','OFFERED'):
-            parts.append('Host' if key != 'OFFERED' else 'Hostangebot')
+            parts.append('Host' if key != 'OFFERED' else 'Host offer')
             note(6 if key != 'OFFERED' else 17, 'bad' if key != 'OFFERED' else 'warn', 'P256_HOST',
-                 'P-256-Hostschlüssel ' + names[key],
-                 'Neuen Hostschlüssel parallel ausrollen, Fingerabdruck verteilen und erst dann alten Schlüssel entfernen.')
+                 'P-256 host key ' + names[key],
+                 'Deploy the new host key alongside the old one. Distribute its fingerprint before retiring the old key.')
     if kex in ('DEFAULT','CONFIRMED','OFFERED'):
-        parts.append({'DEFAULT':'Standard','CONFIRMED':'Option','OFFERED':'Angebot'}[kex])
+        parts.append({'DEFAULT':'Default','CONFIRMED':'Option','OFFERED':'Offered'}[kex])
         note(6 if kex == 'DEFAULT' else 18, 'bad' if kex == 'DEFAULT' else 'warn', 'P256_KEX',
-             'P-256 allein beim Austausch ' + names[kex],
-             ('TLS-Gruppen' if tls else 'KexAlgorithms') +
-             ' prüfen. Erst alternative Clients testen, dann reines P-256 ablösen.')
+             'Standalone P-256 key exchange ' + names[kex],
+             ('TLS groups' if tls else 'KexAlgorithms') +
+             ' need review. Test client compatibility before retiring standalone P-256.')
     if r.get('p256_hybrid'):
-        fields.append(['P-256 · kombiniert', 'Zusammen mit ML-KEM bestätigt. Separater Test für reines P-256 siehe oben.'])
+        fields.append(['P-256 · Hybrid', 'Confirmed with ML-KEM. Standalone P-256 is assessed separately.'])
         if not parts:
             parts.append('Hybrid')
     if parts:
@@ -2916,30 +2963,93 @@ def assess_address(r, args, issues):
             severity = 'info'
         p256 = ('+'.join(parts), severity)
     elif kex == 'UNKNOWN' or incomplete:
-        p256 = ('Offen', 'unknown')
+        p256 = ('Unknown', 'unknown')
     else:
-        p256 = ('Kein Fund', 'info')
+        p256 = ('None seen', 'info')
     if done and (kex == 'UNKNOWN' or (not tls and key == 'UNKNOWN')):
-        note(26, 'unknown', 'P256_UNKNOWN', 'P-256-Test offen', 'Lokale Gruppenunterstützung und Prüflog kontrollieren.')
-    fields.append(['P-256 · Ergebnis', p256[0]])
+        note(26, 'unknown', 'P256_UNKNOWN', 'Inconclusive P-256 test', 'Check local group support and client diagnostics.')
+    fields.append(['P-256 · Result', p256[0]])
     return dict(address=ip, fields=fields, group=group or '–', signature=sig or '–',
                 confirmed=good, possible=possible, standard=standard, identity=identity, p256=p256,
                 meets_policy=bool(r['passed']), meets_verified_policy=bool(r.get('policy_identity_verified')))
 
 
 SHORT_ACTION = {
-    'REVOKED': 'Zertifikat ersetzen', 'VALIDITY': 'Gültigkeit prüfen', 'EXPIRY': 'Zertifikat erneuern',
-    'DNS': 'Namen prüfen', 'TCP': 'Port prüfen', 'TIMEOUT': 'Netzweg prüfen',
-    'SSH_TRUST': 'Fingerabdruck prüfen', 'SSH_UNPINNED': 'known_hosts nutzen',
-    'IDENTITY': 'Vertrauen prüfen', 'CERT': 'Zertifikat prüfen', 'P256_CA': 'Öffentliche Kette prüfen',
-    'P256_CA_SENT': 'Kette prüfen', 'P256_LEAF': 'Serverschlüssel wechseln',
-    'P256_HOST': 'Hostschlüssel wechseln', 'P256_KEX': 'P-256 ablösen',
-    'NO_PQ': 'PQ-Unterstützung prüfen', 'CLIENT': 'Prüfclient prüfen', 'INCONCLUSIVE': 'Test wiederholen',
-    'DEFAULT_CLASSIC': 'Reihenfolge prüfen', 'REVOCATION': 'Widerruf prüfen', 'POLICY': 'ML-KEM prüfen',
-    'ENGINE': 'testssl.sh prüfen', 'OFFER': 'Angebot prüfen', 'DEFAULT': 'Verbindung prüfen',
-    'TOOL': 'Prüfprogramm prüfen', 'MIXED': 'Adressen vergleichen', 'CHAIN_LIMIT': 'Pfad prüfen',
-    'FINDING': 'TLS-Befund beheben', 'GRADE': 'TLS-Note prüfen', 'FINDING_REVIEW': 'Befunde prüfen',
+    'REVOKED': 'Replace certificate', 'VALIDITY': 'Check validity', 'EXPIRY': 'Renew certificate',
+    'DNS': 'Check DNS', 'TCP': 'Check port', 'TIMEOUT': 'Check network path',
+    'SSH_TRUST': 'Verify fingerprint', 'SSH_UNPINNED': 'Use known_hosts',
+    'IDENTITY': 'Check trust', 'CERT': 'Check certificate', 'P256_CA': 'Review CA chain',
+    'P256_CA_SENT': 'Check chain', 'P256_LEAF': 'Replace server key',
+    'P256_HOST': 'Replace host key', 'P256_KEX': 'Phase out P-256',
+    'NO_PQ': 'Check PQ support', 'CLIENT': 'Check test client', 'INCONCLUSIVE': 'Retry test',
+    'DEFAULT_CLASSIC': 'Check preferences', 'REVOCATION': 'Check revocation', 'POLICY': 'Check ML-KEM',
+    'ENGINE': 'Check testssl.sh', 'OFFER': 'Check offer', 'DEFAULT': 'Check connection',
+    'TOOL': 'Check local tools', 'MIXED': 'Compare addresses', 'CHAIN_LIMIT': 'Check trust path',
+    'FINDING': 'Fix TLS finding', 'GRADE': 'Review TLS grade', 'FINDING_REVIEW': 'Review findings',
 }
+
+
+def issue_verdict(issues):
+    top = issues[0] if issues and issues[0]['tone'] != 'info' else None
+    state = {'bad':'ACTION','warn':'PLAN','unknown':'UNKNOWN'}[top['tone']] if top else 'OK'
+    action = SHORT_ACTION.get(top['code'], top['title']) if top else 'No action needed'
+    if top and {'P256_CA','P256_CA_SENT'} & {i['code'] for i in issues} and top['code'] in ('P256_CA', 'P256_LEAF') and any(i['code'] == 'P256_LEAF' for i in issues):
+        action = 'Replace key and chain' if any(i['code'] == 'P256_CA' for i in issues) else 'Review key and chain'
+    return state, action
+
+
+def endpoint_rows(services):
+    """Project the saved evidence into one row per address without contacting DNS.
+
+    Baseline checks belong to a (host, port) pair. Only probe observations
+    belong to individual IPs. The aggregate MIXED warning is service-wide.
+    """
+    import ipaddress
+    rows = []
+    for number, service in enumerate(services, 1):
+        details = service['details']
+        items = [(d['address'], d) for d in details]
+        if not items:
+            items = [(ip, None) for ip in service.get('resolved_addresses', [])] or [('-', None)]
+        for address, detail in items:
+            try:
+                family = 'IPv' + str(ipaddress.ip_address(address).version)
+                scope = 'probe' if detail else 'dns'
+            except ValueError:
+                family, scope, address = '?', 'unknown', 'Unresolved'
+            row = {k: service[k] for k in ('host', 'port', 'protocol', 'service_type',
+                                           'grade', 'life', 'status', 'action')}
+            row.update(number=number, address=address, address_scope=scope,
+                       family_port=family + ':' + str(service['port']))
+            for key in ('possible', 'standard', 'identity', 'p256'):
+                if detail:
+                    row[key], row[key + '_tone'] = detail[key]
+                else:
+                    row[key], row[key + '_tone'] = service[key], service[key + '_tone']
+            if len(details) > 1:
+                relevant = [finding for finding in service['issues']
+                            if finding['code'] != 'MIXED'
+                            and finding['address'] in ('', address)]
+                row['status'], row['action'] = issue_verdict(relevant)
+            row.update(pq_policy_met=detail['meets_policy'] if detail else None,
+                       pq_policy_verified=detail['meets_verified_policy'] if detail else None)
+            rows.append(row)
+    return rows
+
+
+def set_service_metadata(service, local, label=None, http_mode='auto', one_address=False):
+    """Keep the configured application separate from the transport used to test it."""
+    if service['protocol'] == 'SSH':
+        kind = 'SSH'
+    elif label:
+        kind = label
+    elif http_mode == 'yes' or (local and local.http_detected):
+        kind = 'HTTPS'
+    else:
+        kind = 'TLS'
+    addresses = local.addresses if local else []
+    service.update(service_type=kind, resolved_addresses=addresses[:1] if one_address else addresses,
+                   name=report_endpoint((kind, service['host'], service['port'])))
 
 
 def service_report(key, local, records, args):
@@ -2952,20 +3062,20 @@ def service_report(key, local, records, args):
     for field in ('possible', 'standard', 'identity', 'p256'):
         values = [d[field] for d in details]
         if not values:
-            value, tone = ('Aus', 'muted')
+            value, tone = ('Off', 'muted')
         elif all(v == values[0] for v in values):
             value, tone = values[0]
         else:
-            value = 'Teilweise' if field == 'possible' and any(v[0] == 'Ja' for v in values) else 'Gemischt'
+            value = 'Partial' if field == 'possible' and any(v[0] == 'Yes' for v in values) else 'Mixed'
             tone = 'bad' if any(v[1] == 'bad' for v in values) else 'warn'
-            add_issue(issues, 10, 'warn', 'MIXED', 'Adressen liefern unterschiedliche Ergebnisse',
-                      'IPv4, IPv6 und alle Backends getrennt prüfen.')
+            add_issue(issues, 10, 'warn', 'MIXED', 'Results differ across addresses',
+                      'Check IPv4, IPv6, and each backend separately.')
         service[field], service[field + '_tone'] = value, tone
     if not details:
         if local and local.local.verified:
-            service.update(identity='Geprüft', identity_tone='good')
+            service.update(identity='Verified', identity_tone='good')
         else:
-            service.update(identity='Offen', identity_tone='unknown')
+            service.update(identity='Unknown', identity_tone='unknown')
     # Most important confirmed issues come first, then gaps and planning items.
     unique = {}
     for i in issues:
@@ -2973,14 +3083,13 @@ def service_report(key, local, records, args):
     issues = sorted(unique.values(), key=lambda i: (['bad','unknown','warn','info'].index(i['tone']), i['rank']))
     # Never let optional path building hide a confirmed migration need.
     issues.sort(key=lambda i: i['code'] == 'CHAIN_LIMIT')
-    top = issues[0] if issues and issues[0]['tone'] != 'info' else None
-    state = {'bad':'HANDELN','warn':'PLANEN','unknown':'OFFEN'}[top['tone']] if top else 'OK'
-    action = SHORT_ACTION.get(top['code'], top['title']) if top else 'Kein akuter Befund'
-    if top and {'P256_CA','P256_CA_SENT'} & {i['code'] for i in issues} and top['code'] in ('P256_CA', 'P256_LEAF') and any(i['code'] == 'P256_LEAF' for i in issues):
-        action = 'Schlüssel + Kette erneuern' if any(i['code'] == 'P256_CA' for i in issues) else 'Schlüssel und Kette prüfen'
+    state, action = issue_verdict(issues)
     service.update(status=state, action=action, issues=issues,
                    pq_policy_met=all(r['passed'] for r in records) if records else None,
                    pq_policy_verified=all(r.get('policy_identity_verified') for r in records) if records else None)
+    label = getattr(args, 'service_types', {}).get(key) if getattr(args, 'services', None) else None
+    label = label or next((r['service_type'] for r in records if r.get('service_type')), None)
+    set_service_metadata(service, local.local if local else None, label, args.http_mode, args.one_address)
     return service
 
 
@@ -2989,48 +3098,50 @@ def build_admin_report(results, pq_results, args, clients):
     by_service = {}
     for r in pq_results:
         by_service.setdefault((r['protocol'],r['host'],r['port']), []).append(r)
-    keys = list(dict.fromkeys([*local, *by_service]))
+    observed = dict.fromkeys([*local, *by_service])
+    ordered = [k for k in getattr(args, 'service_types', {}) if k in observed]
+    keys = list(dict.fromkeys([*ordered, *observed]))
     services = [service_report(k, local.get(k), by_service.get(k, []), args) for k in keys]
     if args.sort == 'attention':
         services.sort(key=lambda s: STATUS_ORDER.index(s['status']))
     reasons = []
     if any(not r.passed for r in results):
-        reasons.append('Basisprüfung nicht bestanden')
+        reasons.append('baseline failed')
     if args.pqc == 'require' and any(not r['passed'] for r in pq_results):
-        reasons.append('PQ-Vorgabe nicht überall nachgewiesen')
+        reasons.append('PQ policy unconfirmed on one or more addresses')
     if args.strict and any(s['status'] != 'OK' for s in services):
-        reasons.append('mindestens ein Urteil ungleich OK')
-    target = 'ML-KEM' if args.pqc_policy == 'nist' else 'ML-KEM oder SNTRUP'
-    policy = ('PQ-Vorgabe je geprüfter Adresse · ' + target +
-              (' erforderlich' if args.pqc == 'require' else ' nur berichten')) if pq_results else 'Nur Basisprüfung · PQ und P-256 nicht getestet'
+        reasons.append('at least one service requires attention')
+    target = 'ML-KEM' if args.pqc_policy == 'nist' else 'ML-KEM or SNTRUP'
+    policy = ('PQ policy per tested address · ' + target +
+              (' required' if args.pqc == 'require' else ' for information only')) if pq_results else 'Baseline only · PQ and P-256 checks disabled'
     if args.strict:
-        policy += ' · strenge Auswertung'
+        policy += ' · strict mode'
     if args.demo:
-        policy += ' · Rückgabecode simuliert'
+        policy += ' · simulated exit code'
     notes = [
-        'HANDELN = konkreter Befund. OFFEN = wichtige Messung fehlt. PLANEN = Konfiguration prüfen oder umstellen. OK gilt nur für den Prüfumfang.',
-        'Rückgabecode 1 bei ' + ('jedem offenen oder negativen Urteil und bei unvollständigem Zertifikatspfad.' if args.strict else
-                                  'fehlgeschlagener Basisprüfung oder verfehlter Pflichtvorgabe. Weitere Befunde separat beachten.'),
+        'ACTION = address a finding. UNKNOWN = key evidence is missing. PLAN = schedule a review or change. OK covers only the checks performed.',
+        'Exit code 1 for ' + ('any status other than OK, including incomplete certificate paths.' if args.strict else
+                                  'a failed baseline or unmet requirement. Review additional findings separately.'),
     ]
     if pq_results:
-        notes += ['PQ bezeichnet den Post-Quanten-Schlüsselaustausch. Ja erfordert eine erfolgreiche Verbindung. Kein Beleg gilt für die getesteten Verfahren.',
-                  'Eine bestätigte Identität kann auf einer klassischen Signatur beruhen. Der PQ-Test beweist keine durchgehend quantensichere Verbindung.',
-                  'P-256 · CA = Zertifizierungsstelle, Server bzw. Host = Signaturschlüssel, Standard = im normalen Austausch, Option = im Zusatztest, Hybrid = nur in Kombination bestätigt.',
-                  'Kein Fund gilt nur für die geprüften Varianten. Ein offener Test belegt keine Schwachstelle.']
+        notes += ['PQ means post-quantum key exchange. Yes requires a successful handshake. Unproven covers only the algorithms tested.',
+                  'A verified identity can rely on a classical signature. The PQ test alone cannot establish full quantum resistance.',
+                  'P-256 · CA = certificate authority. Server or Host = signing key. Default = normal exchange. Option = separate test. Hybrid = confirmed only in combination.',
+                  'None seen covers only the variants tested. Missing evidence does not establish a vulnerability.']
     if pq_results and args.pqc_policy == 'nist':
-        notes.append('ML-KEM ist das hier geforderte Post-Quanten-Verfahren. SNTRUP zählt bei SSH als PQ-Nachweis, erfüllt allein aber diese Vorgabe nicht.')
+        notes.append('This policy requires ML-KEM. SNTRUP counts as a post-quantum exchange in SSH but alone cannot meet this policy.')
     if any(k[0] == 'TLS' for k in by_service):
-        notes += ['Der lokal ermittelte Zertifikatspfad kann von Chrome abweichen. Die für den 15.03.2027 angekündigte Chrome-Regel betrifft P-256 bei öffentlichen Zertifizierungsstellen. Private Vertrauensanker sind ausgenommen.']
+        notes += ['Chrome may build a different path. Its planned March 15, 2027 change covers P-256 CA keys in chains to the Chrome Root Store. Locally trusted private roots are outside that change.']
     if any(k[0] == 'SSH' for k in by_service):
-        notes += ['SSH läuft mit -F /dev/null ohne persönliche Konfiguration. Die Prüfung sendet keine Anmeldedaten und kann im Serverlog erscheinen.']
+        notes += ['SSH uses -F /dev/null to ignore personal configuration. These checks send no login credentials and may appear in server logs.']
     if any(i['code'] == 'CHAIN_LIMIT' for s in services for i in s['issues']):
-        notes.append('Die separate Prüfung des Zertifikatspfads benötigt das optionale Python-Paket cryptography ab Version 42 und passende Stammzertifikate.')
+        notes.append('Independent path validation requires the optional Python cryptography package (version 42 or later) and appropriate trusted root certificates.')
     if args.one_address:
-        notes.append('Bei den Algorithmustests wurde je Ziel nur die erste aufgelöste Adresse geprüft.')
+        notes.append('Only the first resolved address per service was selected for algorithm checks.')
     if not results and pq_results:
-        notes.append('Die Basisprüfung mit Ablauf-, Widerrufs- und testssl.sh-Befunden ist ausgeschaltet.')
+        notes.append('Baseline checks for expiration, revocation, and testssl.sh findings are disabled.')
     return dict(version=SCRIPT_VERSION, generated_at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                tables=detail_tables(services, results, pq_results, args),
+                endpoints=endpoint_rows(services), tables=detail_tables(services, results, pq_results, args),
                 demo=args.demo, policy=policy, policy_date=POLICY_DATE, clients=clients, services=services,
                 exit_code=int(bool(reasons)), exit_reasons=reasons, notes=notes, strict=args.strict)
 
@@ -3058,36 +3169,39 @@ def example_report(args):
     hybrid = 'X25519MLKEM768'
     ssh = 'mlkem768x25519-sha256'
     data = [entry(10,'web.example','TLS',hybrid,[hybrid],'ecdsa_secp256r1_sha256',leaf='P-256',issuer='P-256'),
-            entry(11,'portal.example','TLS','X25519',[hybrid],'ecdsa_secp384r1_sha384'),
-            entry(12,'archiv.example','TLS','X25519',[],'ecdsa_secp384r1_sha384'),
-            entry(13,'admin.example','SSH',ssh,[ssh],'ssh-ed25519'),
+            entry(10,'web.example','TLS','X25519',[hybrid],'ecdsa_secp384r1_sha384'),
+            entry(12,'archive.example','TLS','X25519',[],'ecdsa_secp384r1_sha384'),
+            entry(10,'web.example','SSH',ssh,[ssh],'ssh-ed25519'),
             entry(14,'vpn.example','SSH','',[],'')]
+    data[1].update(port=995, service_type='POP3S')
+    data[4]['address'] = '2001:db8::14'
     data[1]['forced_probes'][hybrid] = dict(data[1]['default_probe'],group=hybrid)
-    data[3]['default_probe']['fingerprint'] = 'SHA256:Beispielwert'
+    data[3]['default_probe']['fingerprint'] = 'SHA256:ExampleValue'
     data[4]['fallback'] = 'UNKNOWN'
     baseline = []
     for r in data[:3]:
-        l = LocalResult(r['host'],443, dns=True,tcp=True,verified=True,date_valid=True,http_detected=True,
+        l = LocalResult(r['host'],r['port'], dns=True,tcp=True,verified=True,date_valid=True,
+                        http_detected=True if r['port'] == 443 else None,
                         addresses=[r['address']],issuer='CN=Demo Issuer', tls_version='TLSv1.3',
                         cipher='TLS_AES_256_GCM_SHA384', not_after='2027-02-18',days_left=64,
                         revocation=RevocationResult(status='GOOD'))
         baseline.append(HostResult(l, TestsslResult('rating',grades=['A+'],worst_grade='A+')))
-    return baseline, data, ['Simulierte Befunde · keine Netzwerkverbindung']
+    return baseline, data, ['Synthetic data · no network connections']
 
 
 # The presentation filter never changes which handshakes are attempted.
 TABLE_CATALOG = {
-    'actions': ('Nächste Schritte', 'Welche Änderung hat Vorrang?', ['Nr', 'Priorität', 'Befund', 'Nächster Schritt']),
-    'pq': ('Schlüsselaustausch', 'Was funktioniert je Adresse? Standard zeigt die Auswahl des Prüfclients. Mit Identität zählt nur dieselbe erfolgreiche PQ-Verbindung.', ['Nr','Adresse','Standard','PQ bestätigt','Mit Identität','Klassisch möglich']),
-    'p256': ('P-256 im Einsatz', 'Wo wird P-256 verwendet? Ein Hybrid nutzt zusätzlich ML-KEM. Die Spalte Austausch erfasst nur reines P-256.', ['Nr','Adresse','Austausch','Server- oder Hostschlüssel','Zertifizierungsstelle','Hybrid bestätigt']),
-    'cert': ('Zertifikatskette', 'Welcher Schlüssel gehört wem? Geprüft bezeichnet den lokal aufgebauten Pfad. Gesendet allein belegt keine Vertrauenskette.', ['Nr','Adresse','Rolle','Schlüssel','Nachweis','Zertifikatsname']),
-    'identity': ('Serveridentität', 'Ist der Server bestätigt? Die Signatur weist den Server aus. Der Schlüsselaustausch schützt die Vertraulichkeit.', ['Nr','Adresse','Server-Signatur','Identität im Standard','PQ-Signatur im Test']),
-    'ssh': ('SSH-Hostschlüssel', 'Welchen Schlüssel hat der Server gezeigt? Fingerabdruck unabhängig abgleichen. Ein gelungener Austausch bestätigt keinen Benutzerzugang.', ['Nr','Adresse','Hostschlüssel','Vertrauen','Fingerabdruck']),
-    'tls': ('Web und TLS', 'Welche Basisprüfungen sind bestanden? Die Note und die Restlaufzeit gelten pro Host. Die Note bewertet die Webkonfiguration separat.', ['Nr','TLS mit Python','Note','Gültig bis','Rest','Widerruf','Schwerster Befund']),
-    'findings': ('Fehler und Hinweise', 'Was erklärt die Bewertung? Ausführliche technische Meldungen stehen in den Rohdaten.', ['Nr','Adresse','Quelle','Meldung']),
-    'probes': ('Verbindungsversuche', 'Wie ging jeder Versuch aus? Eine Ablehnung oder ein Zeitlimit beweist keine generelle Nichtunterstützung.', ['Nr','Adresse','Test','Ergebnis','Ausgehandelt','Identität']),
+    'actions': ('Next steps', 'Which action takes priority?', ['No.', 'Priority', 'Finding', 'Next step']),
+    'pq': ('Key exchange', 'What worked on each address? Default shows the test client’s choice. Verified identity must come from the same PQ connection.', ['No.','IP address','Default','Confirmed PQ','With verified identity','Classical possible']),
+    'p256': ('P-256 usage', 'Where did we observe P-256? Hybrid also uses ML-KEM. Key exchange shows standalone P-256 only.', ['No.','IP address','Key exchange','Server or host key','Certificate authority','Hybrid confirmed']),
+    'cert': ('Certificate chain', 'Which key belongs to whom? Verified identifies a locally validated path. Sent alone does not establish trust.', ['No.','IP address','Role','Key','Evidence','Certificate name']),
+    'identity': ('Server identity', 'Did the client verify the server? The signature identifies the server. Key exchange protects confidentiality.', ['No.','IP address','Server signature','Default identity','PQ signature test']),
+    'ssh': ('SSH host keys', 'Which key did the server present? Verify fingerprints independently. A handshake does not prove user access.', ['No.','IP address','Host key','Trust','Fingerprint']),
+    'tls': ('Web and TLS', 'How did the baseline checks perform? The grade and remaining certificate lifetime apply to the hostname and port.', ['No.','Python TLS','Grade','Expires','Left','Revocation','Worst finding']),
+    'findings': ('Errors and notes', 'What explains the assessment? Full diagnostics are available in the raw data.', ['No.','IP address','Source','Message']),
+    'probes': ('Handshake attempts', 'How did each attempt end? A rejection or timeout alone cannot rule out support.', ['No.','IP address','Test','Outcome','Negotiated','Identity']),
 }
-TABLE_ALIASES = dict(aktionen='actions', massnahmen='actions', maßnahmen='actions', kette='cert',
+TABLE_ALIASES = dict(chain='cert', certificates='cert', exchange='pq', aktionen='actions', massnahmen='actions', maßnahmen='actions', kette='cert',
                      zertifikate='cert', identitaet='identity', identität='identity',
                      befunde='findings', hinweise='findings', tests='probes', versuche='probes', alle='all')
 
@@ -3098,40 +3212,40 @@ def selected_tables(args, parser):
         for value in block.lower().split(','):
             key = TABLE_ALIASES.get(value.strip(),value.strip())
             if key not in TABLE_CATALOG and key != 'all':
-                parser.error(f'Unbekannte Tabelle {key!r}. Auswahl mit --list-tables anzeigen.')
+                parser.error(f'Unknown table {key!r}. Use --list-tables to see available names.')
             if key not in keys:
                 keys.append(key)
     if keys and args.details == 'none':
-        parser.error('--tables und --details none schließen sich aus')
+        parser.error('--tables and --details none are mutually exclusive')
     args.tables = list(TABLE_CATALOG) if 'all' in keys else keys
     if args.details is None:
         args.details = 'all' if keys else 'errors'
 
 
 def probe_rows(r):
-    yield 'Standard', r.get('default_probe')
+    yield 'Default', r.get('default_probe')
     for name, probe in r.get('forced_probes',{}).items():
         yield name, probe
     for key, probe in r.get('p256_probes',{}).items():
-        yield {'tls13':'P-256 TLS 1.3', 'tls12':'P-256 TLS 1.2', 'ssh_hostkey':'P-256 Hostschlüssel',
-               'ssh_kex':'P-256 Austausch'}.get(key,key), probe
-    yield 'Klassische Auswahl', r.get('classical_probe')
-    yield 'PQ-Signatur', r.get('pq_auth_probe')
+        yield {'tls13':'P-256 TLS 1.3', 'tls12':'P-256 TLS 1.2', 'ssh_hostkey':'P-256 host key',
+               'ssh_kex':'P-256 exchange'}.get(key,key), probe
+    yield 'Classical choice', r.get('classical_probe')
+    yield 'PQ signature', r.get('pq_auth_probe')
 
 
 def certificate_rows(r):
     path = (r.get('default_probe') or {}).get('verified_path') or {}
     chain = path.get('chain',[]) if path.get('status') == 'verified' else []
     seen = set()
-    for label, certs in [('Geprüft',chain)] + [('Gesendet',p.get('chain',[])) for _,p in probe_rows(r) if p and p.get('complete')]:
+    for label, certs in [('Verified',chain)] + [('Sent',p.get('chain',[])) for _,p in probe_rows(r) if p and p.get('complete')]:
         for c in certs:
             key = c.get('fingerprint') or (c.get('role'), c.get('subject'), c.get('curve'))
             if key in seen:
                 continue
             seen.add(key)
-            role = {'leaf':'Server','intermediate':'Zwischenstelle','root':'Stamm' if label=='Geprüft' else 'Stammkandidat',
-                    'additional':'Zusatz'}.get(c.get('role'),'Offen')
-            yield [role, describe_key(c), label, c.get('subject') or 'Name offen']
+            role = {'leaf':'Server','intermediate':'Intermediate','root':'Root' if label=='Verified' else 'Possible root',
+                    'additional':'Additional'}.get(c.get('role'),'Unknown')
+            yield [role, describe_key(c), label, c.get('subject') or 'Name unknown']
 
 
 def detail_tables(services, results, pq_results, args):
@@ -3152,7 +3266,7 @@ def detail_tables(services, results, pq_results, args):
         proto, host, port = service['protocol'],service['host'],service['port']
         base = local.get((host,port)) if proto == 'TLS' else None
         for issue in service['issues']:
-            tag = {'bad':'X HANDELN','unknown':'? OFFEN','warn':'! PLANEN','info':'i Info'}[issue['tone']]
+            tag = {'bad':'X ACTION','unknown':'? UNKNOWN','warn':'! PLAN','info':'i Info'}[issue['tone']]
             title = issue['title']
             if issue['address'] and len(service['details']) > 1:
                 title += ' (' + issue['address'] + ')'
@@ -3161,9 +3275,9 @@ def detail_tables(services, results, pq_results, args):
         if base:
             b = dict(service['baseline'])
             append('tls', num, base.local.tls_version, service['grade'],base.local.not_after,
-                   service['life'],b.get('Widerruf','–'),base.testssl.worst_severity if base.testssl else '–')
+                   service['life'],b.get('Revocation','–'),base.testssl.worst_severity if base.testssl else '–')
             for k,v in service['baseline']:
-                if k in ('Diagnose','Hinweis','Weitere Befunde') or k.split()[0] in KNOWN_SEVERITIES:
+                if k in ('Diagnostic','Note','More findings') or k.split()[0] in KNOWN_SEVERITIES:
                     append('findings',num,'Host',k,v)
         for d in service['details']:
             ip = d['address']
@@ -3171,40 +3285,40 @@ def detail_tables(services, results, pq_results, args):
             fields = dict(d['fields'])
             default = r.get('default_probe') or {}
             done = default.get('complete')
-            append('pq',num,ip,d['group'],fields['PQ bestätigt'], fields['PQ mit Identitätsprüfung'],
-                   'Ja' if r.get('fallback') == 'YES' else 'Kein Beleg' if r.get('fallback') == 'NOT_PROVEN' else 'Offen')
-            append('identity',num,ip,d['signature'],d['identity'][0],fields.get('PQ-Signatur im Test',
-                   'Kein Beleg' if r.get('pq_auth_probe') else 'Nicht getestet'))
+            append('pq',num,ip,d['group'],fields['Confirmed PQ'], fields['PQ with verified identity'],
+                   'Yes' if r.get('fallback') == 'YES' else 'Unproven' if r.get('fallback') == 'NOT_PROVEN' else 'Unknown')
+            append('identity',num,ip,d['signature'],d['identity'][0],fields.get('PQ signature test',
+                   'Unproven' if r.get('pq_auth_probe') else 'Not tested'))
             if proto == 'SSH':
                 append('ssh',num,ip,d['signature'],d['identity'][0],default.get('fingerprint') or '–')
             codes = {i['code'] for i in service['issues'] if i.get('address') == ip}
             if 'cert' in data and proto == 'TLS' and (all_details or 'cert' in args.tables or codes & {'P256_CA','P256_LEAF','P256_CA_SENT','IDENTITY','CHAIN_LIMIT'}):
                 certs = list(certificate_rows(r))
-                for row in certs or [['–','–','Offen','Kein Zertifikat ausgelesen']]:
+                for row in certs or [['–','–','Unknown','No certificate available']]:
                     append('cert',num,ip,*row)
-            if all_details or 'p256' in args.tables or d['p256'][0] not in ('Kein Fund','Offen') or 'P256_UNKNOWN' in codes:
-                server = fields.get('P-256 · Hostschlüssel') or ('Ja' if 'P256_LEAF' in codes else
-                         'Kein Fund' if done and default.get('chain') and default['chain'][0].get('public_key') and not default['chain'][0].get('read_error') else 'Offen')
-                ca = ('–' if proto == 'SSH' else 'Im lokalen Pfad' if 'P256_CA' in codes else
-                      'Nur gesendet' if 'P256_CA_SENT' in codes else 'Offen' if not done or 'CHAIN_LIMIT' in codes else 'Kein Fund')
-                kex = fields['P-256 · Austausch']
-                if fields.get('P-256 · bestätigt mit'):
-                    kex += ' · ' + fields['P-256 · bestätigt mit']
-                append('p256',num,ip,kex,server,ca,'Ja' if r.get('p256_hybrid') else '–')
-            for k in ('Diagnose','Pfaddiagnose','Erzwungene PQ-Tests'):
-                if k in fields and (k != 'Erzwungene PQ-Tests' or all_details or not r.get('successful_groups')):
+            if all_details or 'p256' in args.tables or d['p256'][0] not in ('None seen','Unknown') or 'P256_UNKNOWN' in codes:
+                server = fields.get('P-256 · Host key') or ('Yes' if 'P256_LEAF' in codes else
+                         'None seen' if done and default.get('chain') and default['chain'][0].get('public_key') and not default['chain'][0].get('read_error') else 'Unknown')
+                ca = ('–' if proto == 'SSH' else 'In local path' if 'P256_CA' in codes else
+                      'Sent only' if 'P256_CA_SENT' in codes else 'Unknown' if not done or 'CHAIN_LIMIT' in codes else 'None seen')
+                kex = fields['P-256 · Key exchange']
+                if fields.get('P-256 · Confirmed with'):
+                    kex += ' · ' + fields['P-256 · Confirmed with']
+                append('p256',num,ip,kex,server,ca,'Yes' if r.get('p256_hybrid') else '–')
+            for k in ('Diagnostic','Path diagnostic','Forced PQ tests'):
+                if k in fields and (k != 'Forced PQ tests' or all_details or not r.get('successful_groups')):
                     append('findings',num,ip,k,fields[k])
             if 'probes' in data:
                 for label,p in probe_rows(r):
                     if not p:
                         continue
                     ok = p['complete']
-                    outcome = 'Verbunden' if ok else report_short_error(p.get('diagnostic',''))
+                    outcome = 'Connected' if ok else report_short_error(p.get('diagnostic',''))
                     negotiated = p.get('group') or '–'
-                    if label in ('PQ-Signatur','P-256 Hostschlüssel'):
+                    if label in ('PQ signature','P-256 host key'):
                         negotiated += ' · ' + (p.get('signature') or '–')
                     append('probes',num,ip,label,outcome,negotiated if ok else '–',
-                           'Geprüft' if p.get('verified') and ok else 'Unbestätigt' if ok else '–')
+                           'Verified' if p.get('verified') and ok else 'Unverified' if ok else '–')
     for (tag,title,action),numbers in sorted(actions.items(),key=lambda e: 'X?!i'.index(e[0][0][0])):
         append('actions',', '.join(dict.fromkeys(numbers)),tag,title,action)
     tables = []
@@ -3215,7 +3329,6 @@ def detail_tables(services, results, pq_results, args):
     return tables
 
 
-
 def print_security_report(report, results, pq_results, args):
     """Adaptive plain/ANSI tables. Keep widths independent of escape codes."""
     import textwrap
@@ -3223,16 +3336,18 @@ def print_security_report(report, results, pq_results, args):
     color = ReportColor(args.color, args.palette)
     width = max(60, min(args.width or shutil.get_terminal_size((150,24)).columns, 210))
     services = report['services']
+    endpoints = report['endpoints']
+    dns_only = any(e['address_scope'] == 'dns' for e in endpoints)
     def line(value='', tone='plain', indent=''):
         value = plain_text(value)
         print('\n'.join(indent + color(v, tone) for v in textwrap.wrap(value, max(1, width-len(indent)), break_on_hyphens=False)) if value else '')
     def title(label):
         print()
         line(label, 'heading')
-    def table(headers, widths, rows):
+    def table(headers, widths, rows, continuation=()):
         if not rows:
             return
-        def row(values, heading=False):
+        def row(values, widths, heading=False):
             cols, tones = [], []
             for value, n in zip(values, widths):
                 val, tone = value if isinstance(value, tuple) else (value, 'heading' if heading else 'plain')
@@ -3243,87 +3358,146 @@ def print_security_report(report, results, pq_results, args):
             for bits in itertools.zip_longest(*cols, fillvalue=''):
                 print('  '.join(color(bit.ljust(w) if i != len(bits)-1 else bit, t)
                                 for i,(bit,w,t) in enumerate(zip(bits,widths,tones))).rstrip())
-        row(headers, True)
-        print('  '.join('─'*w for w in widths))
-        for values in rows:
-            row(values)
+        row(headers, widths, True)
+        for labels, sizes, _ in continuation:
+            row(labels, sizes, True)
+        print('─' * width if continuation else '  '.join('─'*w for w in widths))
+        for index, values in enumerate(rows):
+            if index and continuation:
+                print()
+            row(values, widths)
+            for _, sizes, data_rows in continuation:
+                row(data_rows[index], sizes)
     if report['demo']:
-        line('BEISPIELDATEN · Keine Server kontaktiert', 'warn')
-    line(f"DIENSTPRÜFUNG  {report['version']}   |   {len(services)} {'Dienst' if len(services) == 1 else 'Dienste'}   |   {report['generated_at']}", 'heading')
+        line('SAMPLE DATA · No servers contacted', 'warn')
+    line(f"SERVICE CHECK  {report['version']}   |   {report['generated_at']}", 'heading')
+    line(f"{len(services)} {'service' if len(services) == 1 else 'services'} · "
+         f"{len(endpoints)} {'endpoint' if len(endpoints) == 1 else 'endpoints'}", 'heading')
     line(report['policy'])
     print()
-    line('LEGENDE', 'heading')
-    for key,txt in [('HANDELN','Konkreten Befund beheben'), ('PLANEN','Umstellung oder Prüfung planen'),
-                    ('OFFEN','Wichtige Messung fehlt'), ('OK','Kein Handlungsbedarf im Prüfumfang')]:
+    line('LEGEND', 'heading')
+    for key,txt in [('ACTION','Address a finding'), ('PLAN','Schedule a review or change'),
+                    ('UNKNOWN','Key evidence is missing'), ('OK','No action needed for these checks')]:
         print('  ' + color.status(key.ljust(7), STATUS_TONE[key]) + '  ' + txt)
+    line('No. links each service to its details. Multiple addresses share the same service number.')
+    if any(i['code'] == 'MIXED' for s in services for i in s['issues']):
+        line('Results vary by address. Check every row with the same service number.', 'warn')
+    if any(e['service_type'] not in ('SSH','TLS') for e in endpoints):
+        line('Service = configured or detected type. A TLS handshake alone cannot verify application behavior.')
+    if dns_only:
+        line('DNS only = resolved addresses. With PQ testing off, results apply to the hostname and port.', 'info')
     if pq_results:
-        line('PQ möglich = Post-Quanten-Schlüsselaustausch im Test gelungen.')
-        line('ML-KEM = gefordertes PQ-Verfahren.' if args.pqc_policy == 'nist' else 'ML-KEM und bei SSH auch SNTRUP zählen für die Vorgabe.')
-        line('Standard = Wahl des Prüfclients ohne Gruppenvorgabe. Identität = Server dabei bestätigt.')
-        line('P-256 = abzulösende Kurve. CA = Zertifizierungsstelle. Option = im Zusatztest bestätigt.')
-        line('Kein Beleg gilt nur für die getesteten Verfahren. Eine klassische Signatur bleibt möglich.')
+        line('PQ support = can a compatible client complete a post-quantum key exchange?')
+        line('Yes = handshake confirmed. Offered = advertised only. Unproven = no successful PQ exchange in these tests.')
+        line('This policy requires ML-KEM for post-quantum key exchange.' if args.pqc_policy == 'nist' else 'This policy accepts ML-KEM and, for SSH, SNTRUP.')
+        line('Default = key exchange chosen by the test client. Identity = did that connection verify the server?')
+        line('P-256 = elliptic curve flagged for review. CA = certificate authority. Option = confirmed in a separate test.')
+        line('Results apply only to the algorithms tested. A post-quantum key exchange can use a classical server signature.')
         if any(s['protocol']=='SSH' for s in services):
-            line('SSH-Standard ohne persönliche Konfiguration. Identität nur mit --pqc-known-hosts prüfbar.' if not report['demo'] else 'SSH-Standard ohne persönliche Konfiguration.')
+            line('The SSH test ignores personal configuration. Use --pqc-known-hosts to verify server identity.')
     if results:
-        line('Note = testssl.sh. Rest = Tage bis zum Zertifikatsablauf. Beides gilt pro Host.')
+        line('Grade = testssl.sh rating. Left = days until certificate expiration. Both apply to the hostname and port.')
     print()
-    totals = [(sum(s['status']==k for s in services),k) for k in STATUS_ORDER]
+    line('ENDPOINT SUMMARY', 'heading')
+    totals = [(sum(s['status']==k for s in endpoints),k) for k in STATUS_ORDER]
     gap = '   ' if sum(len(str(n))+len(k)+3 for n,k in totals)+9 <= width else ' '
     print(gap.join(color.status(f'{n} {k}', STATUS_TONE[k]) for n,k in totals))
-    # A narrow terminal gets a second table instead of truncated evidence.
-    wide = width >= 100
-    columns = [('possible','PQ möglich',12), ('standard','Standard',11)] if pq_results else []
-    if wide and pq_results:
-        columns += [('identity','Identität',11), ('p256','P-256',14)]
-    if results and (width >= 109 or not pq_results):
-        columns += [('grade','Note',4), ('life','Rest',5)]
-    # Use spare room for long hostnames. Preserve headings even for short values.
-    columns = [(k,h,min(w,max(len(h),max(len(s[k]) + (2 if k+'_tone' in s else 0) for s in services))))
-               for k,h,w in columns]
-    size = width - 3 - 9 - 4 - sum(w+2 for _,_,w in columns)
-    # Keep the action visible even for terminals around 120 columns.
-    if size >= 42 and (wide or not pq_results):
-        columns += [('action','Nächster Schritt',min(33,max(19,size-min(35,max(len(s['name']) for s in services))-2)))]
-        size -= columns[-1][2]+2
-    def data(s,k):
-        if k + '_tone' in s:
-            return s[k], s[k+'_tone']
-        return s[k]
-    title('1  ÜBERSICHT')
-    table(['Nr','Dienst','Urteil']+[h for k,h,w in columns], [3,size,9]+[w for k,h,w in columns],
-          [[i,s['name'],(s['status'], STATUS_TONE[s['status']])]+[data(s,k) for k,h,w in columns] for i,s in enumerate(services,1)])
-    if pq_results and not wide:
-        more = [('identity','Identität',11),('p256','P-256',13)]
-        if results:
-            more += [('grade','Note',4),('life','Rest',5)]
+    # Reserve the whole IP literal before fitting optional columns. Stack
+    # related fields under the same endpoint when a single row would wrap it.
+    def data(e, key):
+        if not key:
+            return ''
+        if key == 'status':
+            return e[key], STATUS_TONE[e[key]]
+        if key + '_tone' in e:
+            return e[key], e[key + '_tone']
+        return e[key]
+
+    def field(key, heading, limit=45):
+        size = max((len(str(e[key])) + (2 if key == 'status' or key + '_tone' in e else 0)
+                    for e in endpoints), default=0)
+        return key, heading, max(len(heading), min(limit, size))
+
+    def span(columns):
+        return sum(w + 2 for _, _, w in columns) - 2
+
+    def block(columns):
+        return ([h for _, h, _ in columns], [w for _, _, w in columns],
+                [[data(e, k) for k, _, _ in columns] for e in endpoints])
+
+    number = field('number', 'No.', 7)
+    spacer = ('', '', number[2])
+    host = field('host', 'Host')
+    address = field('address', 'IP address')
+    service = field('service_type', 'Service')
+    family = field('family_port', 'Family:Port')
+    status = [field('status', 'Status'), field('possible', 'PQ support')]
+    rest = ([field('standard', 'Default', 13), field('identity', 'Identity', 12),
+             field('p256', 'P-256', 14)] if pq_results else [])
+    if results:
+        rest.extend([field('grade', 'Grade'), field('life', 'Left', 7)])
+    action = field('action', 'Next step', 43)
+    primary = [number, host, service, address, family] + status
+    spare = width - span(primary) + host[2]
+    compact = spare < min(17, host[2])
+    extra = []
+    if compact:
+        primary = [number, host, service] + status
+        spare = width - span(primary) + host[2]
+        address_width = min(address[2], width - spacer[2] - family[2] - 4)
+        extra.append([spacer, ('address', 'IP address', address_width), family])
+    primary[1] = ('host', 'Host', min(host[2], spare))
+    # Keep Default / Identity / P-256 together. Use a separate continuation
+    # table with the address repeated when the overview can stay one line.
+    if not compact and span(primary + rest) <= width:
+        primary.extend(rest)
+        rest = []
+    if not rest and not compact and width - span(primary) >= 22:
+        primary.append(('action', 'Next step', min(action[2], width - span(primary) - 2)))
+        action = None
+    if rest or action:
+        repeat = [number, address]
+        together = repeat + rest
+        if not compact and span(together) + 22 <= width:
+            together.append(('action', 'Next step', width - span(together) - 2))
+        else:
+            together = []
+            tail = [spacer]
+            if rest:
+                if span([spacer] + rest) + 22 <= width:
+                    tail.extend(rest)
+                else:
+                    if span([spacer] + rest) > width:
+                        tail.extend(rest[3:])
+                        rest = rest[:3]
+                    extra.append([spacer] + rest)
+            extra.append(tail + [('action', 'Next step', width - span(tail) - 2)])
+    else:
+        together = []
+    title('1  OVERVIEW')
+    table(*block(primary), continuation=[block(cols) for cols in extra])
+    if together:
         print()
-        table(['Nr']+[h for k,h,w in more]+['Nächster Schritt'], [3]+[w for k,h,w in more]+[width-5-sum(w+2 for k,h,w in more)],
-              [[i]+[data(s,k) for k,h,w in more]+[s['action']] for i,s in enumerate(services,1)])
-    if wide and pq_results and not any(k == 'action' for k,_,_ in columns):
-        # Compact summary for a medium-width console.
-        rest = [('grade','Note',4), ('life','Rest',5)] if results and width < 109 else []
-        print()
-        table(['Nr']+[h for _,h,_ in rest]+['Nächster Schritt'],[3]+[w for _,_,w in rest]+[width-5-sum(w+2 for _,_,w in rest)],
-              [[i]+[s[k] for k,_,_ in rest]+[s['action']] for i,s in enumerate(services,1)])
+        table(*block(together))
     if pq_results:
         n = len(pq_results)
         passed = sum(r['passed'] for r in pq_results)
         confirmed = sum(r.get('policy_identity_verified', False) for r in pq_results)
-        line(f'PQ-Vorgabe erfüllt bei {passed}/{n} Adressprüfungen, davon {confirmed} mit bestätigter Identität.')
-    reason = ', '.join(report['exit_reasons']) or 'gewählte Pflichtprüfungen bestanden'
-    line(f"Rückgabecode {report['exit_code']} · {reason}.", 'heading')
+        line(f'{passed}/{n} address checks met the PQ policy. Of those, {confirmed} verified the server identity.')
+    reason = ', '.join(report['exit_reasons']) or 'all required checks passed'
+    line(f"Exit code {report['exit_code']} · {reason}.", 'heading')
     if not args.strict:
-        line('Nur Pflichtprüfungen zählen für den Rückgabecode. Mit --strict zählt jedes Urteil.')
+        line('Only required checks affect the exit code. Use --strict to include every status.')
     if args.details == 'none':
         return
     tables = report.get('tables', [])
     if not tables:
-        line('Keine passenden Detailzeilen. Alle Dienste mit --details all anzeigen.')
+        line('No matching details. Use --details all to show all services.')
     for pos, block in enumerate(tables, 2):
         title(f"{pos}  {block['title'].upper()}  ·  --tables {block['id']}")
         headers, rows = block['headers'], block['rows']
         if not rows:
-            line('Keine Einträge für diese Auswahl.')
+            line('No rows match this selection.')
             continue
         line(block['intro'])
         # Allocate widths by content. Protect short columns and distribute
@@ -3344,16 +3518,19 @@ def print_security_report(report, results, pq_results, args):
                 row[1] = (row[1][2:], {'X':'bad','!':'warn','?':'unknown','i':'info'}[row[1][0]])
             colored.append(row)
         table(headers, widths, colored)
-    title('PRÜFUMFANG')
+    title('SCOPE')
     for value in report['clients']:
         if (args.details == 'all' and not args.tables) or not value.startswith(('TLS ·', 'SSH ·')):
             line(value)
-    for note in report['notes'][2:]:
-        if (args.details == 'all' and not args.tables) or note.startswith(('SSH läuft', 'Die Basis', 'Bei den Algorithmustests', 'Die separate')) or (
-                'Chrome' in note and any(i['code'].startswith('P256_CA') for s in services for i in s['issues'])):
+    # In compact mode, skip the legend and PQ definitions already shown above.
+    full = args.details == 'all' and not args.tables
+    first = 2 if full or not pq_results else 6 + int(args.pqc_policy == 'nist')
+    ca_finding = any(i['code'].startswith('P256_CA') for s in services for i in s['issues'])
+    for note in report['notes'][first:]:
+        if full or ca_finding or 'Chrome' not in note:
             line(note)
     if args.raw_details:
-        title('ROHDATEN')
+        title('RAW DATA')
         for result in (report['original_results'] if 'original_results' in report else map(serialise_result,results)):
             print(json.dumps(result, indent=2, ensure_ascii=True, default=str))
         for item in pq_results:
@@ -3365,15 +3542,14 @@ def write_admin_html(path, report):
     """Render the same assessment as the terminal. No scripts or external assets."""
     from html import escape
     import re
-    from pathlib import Path
 
     def h(value):
         # Treat certificate names, DNS, client diagnostics and all report data
         # as text. Drop control and directional override characters.
         return escape(re.sub(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', ' ', str(value)))
 
-    states = {'HANDELN': ('bad', 'Handeln'), 'OFFEN': ('unknown', 'Offen'),
-              'PLANEN': ('warn', 'Planen'), 'OK': ('good', 'OK')}
+    states = {'ACTION': ('bad', 'Action'), 'UNKNOWN': ('unknown', 'Unknown'),
+              'PLAN': ('warn', 'Plan'), 'OK': ('good', 'OK')}
     marks = {'good': '+', 'bad': '×', 'warn': '!', 'unknown': '?', 'info': 'i', 'muted': '–'}
 
     def marker(tone):
@@ -3384,14 +3560,14 @@ def write_admin_html(path, report):
         return f'<span class="label">{marker(tone)}<span>{h(title)}</span></span>'
 
     def verdict(status):
-        tone, title = states.get(status, states['OFFEN'])
+        tone, title = states.get(status, states['UNKNOWN'])
         return f'<strong class="verdict">{label(tone, title)}</strong>'
 
     css = """
 *{box-sizing:border-box}
 :root{--ink:#10213a;--muted:#42556f;--line:#cdd8e6;--paper:#fff;--pale:#f1f5fb;--link:#004ebd}
 body{margin:0;color:var(--ink);background:var(--pale);font:15px/1.48 system-ui,-apple-system,sans-serif}
-main,header>div,footer{width:min(96%,1460px);margin:auto;padding:0 18px}
+main,header>div,footer{width:min(97%,1750px);margin:auto;padding:0 18px}
 header{color:white;background:#0e213d;padding:24px 0 26px;border-top:5px solid #38a8ff}
 .meta,.sectionhead,summary,.statusbar{display:flex;align-items:center;flex-wrap:wrap;gap:.7rem 1.5rem}
 .meta,.sectionhead{justify-content:space-between}
@@ -3422,8 +3598,17 @@ section{margin:26px 0;scroll-margin-top:12px}
 table{width:100%;border-spacing:0;table-layout:fixed;overflow:hidden;font-size:14px}
 th,td{text-align:left;vertical-align:top;padding:13px 10px}
 thead th{background:#dfe9f6;font-size:13px;vertical-align:bottom}
-.overview thead th:first-child{width:23%}.overview thead th:nth-child(2){width:11%}.overview thead th:last-child{width:25%}
-.number{font:600 13px/1.4 ui-monospace,monospace;color:var(--muted);margin-right:6px}
+.overview thead th:first-child{width:3.5%}
+.overview thead th:nth-child(2){width:15%}
+.overview thead th:nth-child(3){width:6%}
+.overview thead th:nth-child(4){width:13%}
+.overview thead th:nth-child(5){width:8%}
+.overview thead th:nth-child(9){width:9%}
+.overview thead th:last-child{width:14%}
+.overview th,.overview td{padding:12px 6px}
+.overview code{font-size:13px}
+.number{font:600 13px/1.4 ui-monospace,monospace;color:var(--muted)}
+.overview .small{font-size:13px;margin-top:3px}
 nav{display:flex;gap:7px;flex-wrap:wrap;margin:0 0 16px}
 nav a{display:inline-block;padding:6px 12px;border-radius:20px;border:1px solid #9abce5;background:#fff;font-size:14px;text-decoration:none;font-weight:600}
 nav a:hover{background:#dfefff}
@@ -3450,15 +3635,17 @@ summary .small{margin-left:auto}
 ul{padding-left:20px;margin:7px 0}
 li+li{margin-top:5px}
 footer{padding-bottom:24px}
-@media screen and (min-width:1121px) and (max-width:1280px){
-th,td{padding:12px 5px}
-table{font-size:13px}
-.overview thead th:last-child{width:22%}
+@media screen and (min-width:1301px) and (max-width:1480px){
+.overview{font-size:13px}
+.overview .mark{width:17px;height:17px;font-size:13px}
+.overview th,.overview td{padding:12px 4px}
 }
-@media screen and (max-width:1120px){
+@media screen and (max-width:1300px){
+.overview th,.overview td{padding:9px 14px}
+.overview tbody th::before{content:"No. ";color:var(--muted)}
 .legend{grid-template-columns:repeat(2,minmax(0,1fr))}
-.matrix tbody th::before{content:"Nr. ";color:var(--muted)}
-.matrix tbody th a{display:inline}
+.matrix tbody th::before{content:"No. ";color:var(--muted)}
+tbody th a{display:inline}
 table,tbody,tr,th,td{display:block}
 table{background:none;border:0}
 thead{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}
@@ -3487,7 +3674,10 @@ body,.meta,.demo,.sectionhead span{background:white;color:#111;font-size:10pt}
 main,header>div,footer{width:100%;padding:0}
 h1{font-size:19pt}h2{font-size:14pt}
 th,td,thead th,.intro,code,table,.legend dd,.small,.number{font-size:9pt}
-th,td,.matrix td,.matrix th{padding:5px}
+th,td,.matrix td,.matrix th,.overview th,.overview td{padding:4px}
+.overview,.overview code,.overview .small,.overview th,.overview td,.number{font-size:8pt}
+.overview .mark{width:13px;height:13px;font-size:8pt}
+.overview .label{gap:3px}
 .matrix thead th:first-child{width:2.7rem}
 section{margin:12px 0}
 a{color:inherit;text-decoration:none}
@@ -3500,6 +3690,8 @@ tr{break-inside:avoid}
 }
 """
     services = report['services']
+    endpoints = report['endpoints']
+    dns_only = any(e['address_scope'] == 'dns' for e in endpoints)
     tables = report.get('tables', [])
     # Keep anchors independent of server data and allow multiple addresses per service.
     # The first entry for a service in the selected tables is its overview link.
@@ -3508,79 +3700,94 @@ tr{break-inside:avoid}
     for j, table in enumerate(tables, 1):
         for k, row in enumerate(table['rows'], 1):
             if row and str(row[0]) in by_number:
-                targets.setdefault(by_number[str(row[0])], f'messung-{j}-{k}')
+                targets.setdefault(by_number[str(row[0])], f'measurement-{j}-{k}')
     stamp = h(report['generated_at']).replace('T', ' ').replace('+00:00', ' UTC')
     demo = bool(report.get('demo'))
     protocols = {s['name'].split(' ', 1)[0] for s in services}
-    what = ' und '.join(p for p in ('TLS', 'SSH') if p in protocols)
-    title = 'Prüfbericht' + (' für ' + what if what else '')
-    heading = ('Beispieldaten · ' if demo else '') + title
-    out = ['<!doctype html><html lang="de"><head><meta charset="utf-8">',
+    what = ' and '.join(p for p in ('TLS', 'SSH') if p in protocols)
+    title = (what + ' ' if what else '') + 'Service Report'
+    heading = ('Sample data · ' if demo else '') + title
+    out = ['<!doctype html><html lang="en-US"><head><meta charset="utf-8">',
            '<meta name="viewport" content="width=device-width,initial-scale=1">',
            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
            'style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">',
            f'<title>{heading}</title><style>{css}</style></head><body>',
            '<header><div><div class="meta">',
            f'<span>check_tls_local · {h(report["version"])}</span>',
-           '<span class="demo">BEISPIELDATEN · Kein Live-Test</span>' if demo else '',
+           '<span class="demo">SAMPLE DATA · No live scan</span>' if demo else '',
            f'<span>{stamp}</span></div><h1>{title}</h1>',
-           f'<p>{h(report["policy"])}</p><div class="statusbar">']
+           f'<p>{h(report["policy"])}</p><div class="statusbar"><span>Status by endpoint row</span>']
     for key, (tone, name) in states.items():
-        count = sum(s['status'] == key for s in services)
+        count = sum(s['status'] == key for s in endpoints)
         out.append(f'<strong>{label(tone, str(count) + " " + name)}</strong>')
     n = len(services)
-    out += ['</div></div></header><main><section id="uebersicht"><div class="sectionhead">',
-            f'<h2>Übersicht · {n} {"Dienst" if n == 1 else "Dienste"}</h2>',
-            f'<span>Rückgabecode <code>{h(report["exit_code"])}</code></span></div>',
-            '<p class="small">Handeln = Befund beheben · Offen = Messung fehlt · Planen = Änderung vorbereiten · OK = kein Handlungsbedarf im Prüfumfang</p>',
+    out += ['</div></div></header><main><section id="overview"><div class="sectionhead">',
+            f'<h2>Overview · {n} {"service" if n == 1 else "services"} · '
+            f'{len(endpoints)} endpoint {"row" if len(endpoints) == 1 else "rows"}</h2>',
+            f'<span>Exit code <code>{h(report["exit_code"])}</code></span></div>',
+            '<p class="small">Action = address a finding · Unknown = missing evidence · Plan = schedule a review or change · OK = no action needed within the scope of these checks</p>',
+            '<p class="small">Multiple addresses share the same service number. Grade and certificate lifetime apply to the hostname and port.</p>',
+            ('<p class="small"><strong>DNS only</strong> · These addresses came from name resolution. '
+             'With PQ testing off, results apply to the hostname and port.</p>') if dns_only else '',
             '<dl class="legend">',
-            '<div><dt>PQ möglich</dt><dd>Gelingt einem passenden Client der Post-Quanten-Schlüsselaustausch?</dd></div>',
-            '<div><dt>Standard</dt><dd>Was handelt der Prüfclient ohne Vorgabe für den Schlüsselaustausch aus?</dd></div>',
-            '<div><dt>Identität</dt><dd>Konnte der Prüfclient den Server beim Standardversuch bestätigen?</dd></div>',
-            '<div><dt>P-256</dt><dd>Wo kommt diese abzulösende elliptische Kurve im Test vor?</dd></div>',
+            '<div><dt>PQ support</dt><dd>Can a compatible client complete a post-quantum key exchange?</dd></div>',
+            '<div><dt>Default</dt><dd>Which key exchange does the test client negotiate without forcing an algorithm?</dd></div>',
+            '<div><dt>Identity</dt><dd>Did the test client verify the server’s identity in the default connection?</dd></div>',
+            '<div><dt>P-256</dt><dd>Where did the test detect the P-256 curve? Review these uses for replacement.</dd></div>',
             '</dl>']
     if tables:
-        out.append('<nav aria-label="Sprung zu den Detailtabellen">')
+        out.append('<nav aria-label="Jump to a detail table">')
         for j, table in enumerate(tables, 1):
-            out.append(f'<a href="#tabelle-{j}">{h(table["title"])}</a>')
+            out.append(f'<a href="#table-{j}">{h(table["title"])}</a>')
         out.append('</nav>')
-    out.append('<table class="overview" aria-label="Ergebnisse nach Dienst"><thead><tr>')
-    columns = [('possible', 'PQ möglich'), ('standard', 'Standard'),
-               ('identity', 'Identität'), ('p256', 'P-256')]
-    headers = ['Nr. · Dienst', 'Urteil'] + [title for _, title in columns] + ['Nächster Schritt']
+    out.append('<table class="overview" aria-label="Results by endpoint"><thead><tr>')
+    columns = [('possible', 'PQ support'), ('standard', 'Default'),
+               ('identity', 'Identity'), ('p256', 'P-256')]
+    headers = ['No.', 'Host', 'Service', 'IP address', 'Family:Port', 'Status'] + [title for _, title in columns] + ['Next step']
     out.extend(f'<th scope="col">{c}</th>' for c in headers)
     out.append('</tr></thead><tbody>')
-    for i, s in enumerate(services, 1):
+    first_row = {}
+    for index, s in enumerate(endpoints, 1):
+        i = int(s['number'])
+        row_id = f'endpoint-{index}'
+        first_row.setdefault(i, row_id)
         extra = []
         if s.get('grade', '–') not in ('–','-'):
-            extra.append('TLS-Note ' + h(s['grade']))
+            extra.append('TLS grade ' + h(s['grade']))
         if s.get('life','–') != '–':
-            extra.append('Restlaufzeit ' + h(s['life']).replace('d', ' Tage'))
-        caption = '<div class="small">' + ' · '.join(extra) + '</div>' if extra else ''
-        service = f'<span class="number">{i}</span> <code>{h(s["name"])}</code>'
+            days = h(s['life']).removesuffix('d')
+            unit = 'day' if days in ('1', '-1') else 'days'
+            extra.append(f'Expired {days[1:]} {unit} ago' if days.startswith('-') else f'{days} {unit} left')
+        caption = '<br><span class="small">' + ' · '.join(extra) + '</span>' if extra else ''
+        host = f'<code>{h(s["host"])}</code>'
         if i in targets:
-            service = f'<a href="#{targets[i]}">{service}</a>'
-        out.append(f'<tr id="zeile-{i}"><th scope="row">{service}{caption}</th>')
-        out.append(f'<td data-heading="Urteil">{verdict(s["status"])}</td>')
+            host = f'<a href="#{targets[i]}">{host}</a>'
+        out.append(f'<tr id="{row_id}"><th scope="row"><span class="number">{i}</span></th>')
+        out.append(f'<td data-heading="Host"><span>{host}{caption}</span></td>')
+        out.append(f'<td data-heading="Service">{h(s["service_type"])}</td>')
+        scope = '<span class="small"> · DNS only</span>' if s['address_scope'] == 'dns' else ''
+        out.append(f'<td data-heading="IP address"><span><code>{h(s["address"])}</code>{scope}</span></td>')
+        out.append(f'<td data-heading="Family:Port"><code>{h(s["family_port"])}</code></td>')
+        out.append(f'<td data-heading="Status">{verdict(s["status"])}</td>')
         for key, title in columns:
             out.append(f'<td data-heading="{title}">{label(s[key + "_tone"], s[key])}</td>')
-        out.append(f'<td data-heading="Nächster Schritt">{h(s["action"])}</td></tr>')
+        out.append(f'<td data-heading="Next step">{h(s["action"])}</td></tr>')
     out.append('</tbody></table>')
     checks = [d for s in services for d in s['details']]
     if checks:
         count = sum(bool(d.get('meets_policy')) for d in checks)
         identities = sum(bool(d.get('meets_verified_policy')) for d in checks)
-        out.append(f'<p style="margin-top:12px">PQ-Vorgabe erfüllt bei <strong>{count}/{len(checks)}</strong> Adressprüfungen, davon <strong>{identities}</strong> mit bestätigter Identität.</p>')
+        out.append(f'<p style="margin-top:12px"><strong>{count}/{len(checks)}</strong> address checks met the PQ policy. Of those, <strong>{identities}</strong> verified the server identity.</p>')
     if report.get('exit_reasons'):
-        out.append('<p>Grund für Rückgabecode 1 · ' + ', '.join(h(t) for t in report['exit_reasons']) + '</p>')
+        out.append('<p>Exit code 1 · ' + ', '.join(h(t) for t in report['exit_reasons']) + '</p>')
     out.append('</section>')
     if tables:
-        out.append('<section><h2>Befunde und Messwerte</h2>')
+        out.append('<section><h2>Findings and measurements</h2>')
         for j, table in enumerate(tables, 1):
             title, rows = h(table['title']), table['rows']
             count = len(rows)
-            out.append(f'<details class="panel" id="tabelle-{j}" open><summary>'
-                       f'<span>{title}</span><span class="small">{count} {"Zeile" if count == 1 else "Zeilen"}</span>'
+            out.append(f'<details class="panel" id="table-{j}" open><summary>'
+                       f'<span>{title}</span><span class="small">{count} {"row" if count == 1 else "rows"}</span>'
                        '</summary><div class="content">')
             if table.get('intro'):
                 out.append(f'<p class="intro">{h(table["intro"])}</p>')
@@ -3592,10 +3799,10 @@ tr{break-inside:avoid}
                 for k, row in enumerate(rows, 1):
                     number = by_number.get(str(row[0])) if row else None
                     first = h(row[0]) if row else '–'
-                    if number is not None:
-                        first = (f'<a href="#zeile-{number}" title="{h(services[number - 1]["name"])}" '
-                                 f'aria-label="Dienst {number} in der Übersicht">{first}</a>')
-                    out.append(f'<tr id="messung-{j}-{k}"><th scope="row">{first}</th>')
+                    if number in first_row:
+                        first = (f'<a href="#{first_row[number]}" title="{h(services[number - 1]["name"])}" '
+                                 f'aria-label="Service {number} in the overview">{first}</a>')
+                    out.append(f'<tr id="measurement-{j}-{k}"><th scope="row">{first}</th>')
                     for pos, name in enumerate(columns[1:], 1):
                         value = row[pos] if pos < len(row) else '–'
                         cell = '<br>'.join(h(line) for line in str(value).splitlines())
@@ -3603,23 +3810,254 @@ tr{break-inside:avoid}
                     out.append('</tr>')
                 out.append('</tbody></table>')
             else:
-                out.append('<p>Keine Einträge für diese Auswahl.</p>')
-            out.append('<a class="back" href="#uebersicht">↑ Zur Übersicht</a></div></details>')
+                out.append('<p>No rows match this selection.</p>')
+            out.append('<a class="back" href="#overview">↑ Back to overview</a></div></details>')
         out.append('</section>')
-    out.append('<section><h2>Umfang der Prüfung</h2>')
+    out.append('<section><h2>Scope</h2>')
     for key, cls in [('notes', 'notes'), ('clients', 'clients')]:
         if report.get(key):
             out.append(f'<ul class="{cls}">' + ''.join(f'<li>{h(line)}</li>' for line in report[key]) + '</ul>')
-    out.append('</section></main><footer>Der Bericht enthält Angaben zur Konfiguration der geprüften Systeme.</footer></body></html>')
+    out.append('</section></main><footer>This report contains configuration details about the systems tested.</footer></body></html>')
     save_private_report(path, '\n'.join(out))
 
+
+def translate_snapshot(report):
+    """Translate saved 2.6.0 UI strings. Leave measurements, verdicts and raw diagnostics intact."""
+    labels = {
+        'HANDELN': 'ACTION',
+        'OFFEN': 'UNKNOWN',
+        'PLANEN': 'PLAN',
+        'nicht aufrufbar': 'unavailable',
+        'TLS · lokal testbar  ': 'TLS · Local PQ groups  ',
+        'keine bekannte PQ-Gruppe erkannt': 'no supported PQ group found',
+        'TLS · PQ-Signaturen  ': 'TLS · PQ signatures  ',
+        'keine erkannt': 'none detected',
+        'SSH · lokal testbar  ': 'SSH · Local PQ exchanges  ',
+        'kein bekanntes PQ-Verfahren erkannt': 'no supported PQ exchange found',
+        'SSH · PQ-Hostschlüssel  ': 'SSH · PQ host keys  ',
+        'Name nicht aufgelöst': 'Name resolution failed',
+        'DNS-Eintrag und Resolver prüfen.': 'Check the DNS record and resolver.',
+        'offen': 'unknown',
+        'Port nicht erreichbar': 'Port unreachable',
+        'Listener, Firewall und Netzweg prüfen.': 'Check the listener, firewall, and network path.',
+        'Zertifikat widerrufen': 'Certificate revoked',
+        'Zertifikat sofort ersetzen und Ursache klären.': 'Replace the certificate immediately and investigate the cause.',
+        'Zertifikat außerhalb der Gültigkeit': 'Certificate outside its validity period',
+        'Uhrzeit und Gültigkeit prüfen, Zertifikat ersetzen.': 'Check the clock and validity dates. Replace the certificate if necessary.',
+        'Zertifikatsprüfung fehlgeschlagen': 'Certificate verification failed',
+        'Namen, Zertifikatskette und lokale Vertrauensanker prüfen.': 'Check the hostname, certificate chain, and local trust anchors.',
+        'Basisverbindung fehlgeschlagen': 'Baseline connection failed',
+        'TLS-Dienst und Diagnose des Python-Clients prüfen.': 'Check the TLS service and Python client diagnostics.',
+        'Erneuerung und Auslieferung prüfen.': 'Check certificate renewal and deployment.',
+        'Nächste automatische Erneuerung prüfen.': 'Check the next scheduled renewal.',
+        'Zertifikat nicht ausgelesen': 'Could not read certificate',
+        'OpenSSL und Zertifikatsausgabe prüfen.': 'Check OpenSSL and the certificate output.',
+        'Widerrufsstatus offen': 'Revocation status unknown',
+        'Antwort der Zertifizierungsstelle und Erreichbarkeit der Sperrliste prüfen.': 'Check the issuer response and access to the revocation list.',
+        'Kein Widerruf gemeldet': 'No revocation reported',
+        'Ausgeschaltet': 'Off',
+        'Widerrufen': 'Revoked',
+        'Offen': 'Unknown',
+        'Widerruf': 'Revocation',
+        'Diagnose': 'Diagnostic',
+        'testssl.sh unvollständig': 'Incomplete testssl.sh scan',
+        'Lokale Installation und Zeitlimit prüfen.': 'Check the local installation and timeout.',
+        'Abwertungen von testssl.sh bearbeiten.': 'Review testssl.sh grade deductions.',
+        'Schwerer Befund von testssl.sh': 'High-severity testssl.sh finding',
+        'Betroffene TLS-Einstellung in den Details prüfen.': 'Check the affected TLS setting in the details.',
+        'Hinweise von testssl.sh': 'Findings from testssl.sh',
+        'Sicherheitsbefunde nach Schwere priorisieren.': 'Address the most severe findings first.',
+        'Einzelne Tests unvollständig': 'Some checks incomplete',
+        'Hinweise von testssl.sh prüfen.': 'Review testssl.sh warnings.',
+        'Hinweis': 'Note',
+        'Weitere Befunde': 'More findings',
+        'Siehe JSON oder --max-details erhöhen': 'See JSON or increase --max-details',
+        'Basisprüfung unvollständig': 'Baseline incomplete',
+        'Fehler der Basisprüfung in den Details nachlesen.': 'Review the baseline errors in the details.',
+        'Pfaddiagnose': 'Path diagnostic',
+        'P-256 bei einer Zertifizierungsstelle': 'P-256 CA key in the verified path',
+        'P-256 im mitgesendeten Ausstellerzertifikat': 'P-256 issuer certificate sent by server',
+        'Zertifikatskette prüfen. Für öffentliche Chrome-Pfade ab 15.03.2027 Ersatz ohne P-256 bei Ausstellern einplanen.': 'Check the chain with your certificate authority. Plan a chain with no P-256 issuer keys.',
+        'Server nutzt einen P-256-Schlüssel': 'Server uses a P-256 key',
+        'Neuen Serverschlüssel erzeugen, etwa P-384, Zertifikat neu ausstellen und ausrollen.': 'Generate a new server key such as P-384, then reissue and deploy the certificate.',
+        'Zertifikatspfad nur teilweise beurteilbar': 'Certificate path only partially checked',
+        'Für die vollständige lokale Pfadprüfung Python-Paket cryptography und Vertrauensanker prüfen.': 'Check the Python cryptography package and local root certificates.',
+        'SSH-Hostschlüssel nicht bestätigt': 'SSH host key verification failed',
+        'Fingerabdruck über einen unabhängigen Kanal mit known_hosts vergleichen.': 'Verify the fingerprint over an independent channel and compare it with known_hosts.',
+        'Prüfprogramm nicht nutzbar': 'Test client unavailable',
+        'Mit --check-tools den lokalen Client prüfen.': 'Check the local client with --check-tools.',
+        'Zeitlimit erreicht': 'Connection timed out',
+        'Netzweg prüfen und mit längerem --pqc-timeout wiederholen.': 'Check the network path and retry with a longer --pqc-timeout.',
+        'Standardverbindung fehlgeschlagen': 'Default handshake failed',
+        'Dienst, Port und Verfahren beider Seiten prüfen.': 'Check the service, port, and algorithms on both ends.',
+        'SSH-Identität ungeprüft': 'SSH identity unverified',
+        'Mit --pqc-known-hosts und einer geprüften known_hosts wiederholen.': 'Retry with --pqc-known-hosts and a trusted known_hosts file.',
+        'Serveridentität nicht bestätigt': 'Server identity unverified',
+        'Namen, Zertifikatskette und Vertrauensanker des Prüfclients prüfen.': 'Check the hostname, chain, and root certificates trusted by this client.',
+        'Hostschlüssel unabhängig prüfen und mit known_hosts vergleichen.': 'Verify the host key independently and compare it with known_hosts.',
+        'Ja': 'Yes',
+        'PQ belegt, Vorgabe ML-KEM offen': 'PQ confirmed, ML-KEM unconfirmed',
+        'ML-KEM zusätzlich ermöglichen und testen. Der alternative Austausch SNTRUP erfüllt die gewählte Vorgabe nicht.': 'Enable and test ML-KEM. SNTRUP alone does not meet the selected policy.',
+        'Identität beim PQ-Test unbestätigt': 'Identity unverified on the PQ connection',
+        'Zertifikat oder Hostschlüssel genau dieser Verbindung prüfen.': 'Check the certificate or host key for that specific connection.',
+        'Identität nur für anderes Verfahren bestätigt': 'Identity verified only with another algorithm',
+        'Identität erneut mit dem vorgeschriebenen Verfahren prüfen.': 'Verify identity again using the required algorithm.',
+        'PQ möglich, Standard bleibt klassisch': 'PQ available, classical by default',
+        'Reihenfolge der Gruppen auf Client und Server prüfen. Ziel ist ': 'Check group preferences on both ends. Aim for ',
+        'Angebot': 'Offered',
+        'Server nennt PQ, Verbindung unbelegt': 'Server advertises PQ, handshake unconfirmed',
+        'Angebot und lokale Fähigkeiten mit --check-tools vergleichen, dann erneut testen.': 'Compare the offer with local capabilities using --check-tools, then retry.',
+        'Prüfclient kann PQ nicht testen': 'Local client cannot test PQ',
+        'Mit --check-tools und ': 'Use --check-tools and ',
+        ' einen geeigneten Client wählen.': ' to select a suitable client.',
+        'PQ-Test ohne belastbare Antwort': 'Inconclusive PQ test',
+        'Zeitlimit, Verbindungsfehler und lokale Unterstützung prüfen. Test wiederholen.': 'Check timeouts, connectivity, and local support. Repeat the test.',
+        'Kein Beleg': 'Unproven',
+        'Kein PQ-Austausch nachgewiesen': 'No PQ exchange confirmed',
+        'Am TLS-Endpunkt TLS 1.3 und die Gruppe X25519MLKEM768 prüfen.': 'Check TLS 1.3 and the X25519MLKEM768 group on the TLS endpoint.',
+        'OpenSSH-Version und KexAlgorithms für mlkem768x25519-sha256 prüfen.': 'Check the OpenSSH version and KexAlgorithms for mlkem768x25519-sha256.',
+        'Klassisch': 'Classical',
+        'Austausch nicht erkannt': 'Unknown key exchange',
+        'Ausgabe des Prüfclients in den Rohdaten prüfen.': 'Check the raw test client output.',
+        'Fehler': 'Failed',
+        'Geprüft': 'Verified',
+        'Ungeprüft': 'Unverified',
+        'Standard': 'Default',
+        'PQ bestätigt': 'Confirmed PQ',
+        'PQ mit Identitätsprüfung': 'PQ with verified identity',
+        'nicht belegt': 'unproven',
+        'nicht nachgewiesen': 'unproven',
+        'PQ-Signatur im Test': 'PQ signature test',
+        'Zeitüberschreitung': 'Timeout',
+        'Verbindung abgelehnt': 'Connection refused',
+        'Kein Netzweg': 'No route to host',
+        'Netz nicht erreichbar': 'Network unreachable',
+        'Zertifikat nicht bestätigt': 'Certificate unverified',
+        'Erzwungene PQ-Tests': 'Forced PQ tests',
+        'im Standard': 'by default',
+        'im Zusatztest bestätigt': 'confirmed in a separate test',
+        'nur angeboten': 'advertised only',
+        'P-256 · Austausch': 'P-256 · Key exchange',
+        'P-256 · bestätigt mit': 'P-256 · Confirmed with',
+        'P-256 · Hostschlüssel': 'P-256 · Host key',
+        'Hostangebot': 'Host offer',
+        'P-256-Hostschlüssel ': 'P-256 host key ',
+        'Neuen Hostschlüssel parallel ausrollen, Fingerabdruck verteilen und erst dann alten Schlüssel entfernen.': 'Deploy the new host key alongside the old one. Distribute its fingerprint before retiring the old key.',
+        'P-256 allein beim Austausch ': 'Standalone P-256 key exchange ',
+        'TLS-Gruppen': 'TLS groups',
+        ' prüfen. Erst alternative Clients testen, dann reines P-256 ablösen.': ' need review. Test client compatibility before retiring standalone P-256.',
+        'Kein Fund': 'None seen',
+        'P-256-Test offen': 'Inconclusive P-256 test',
+        'Lokale Gruppenunterstützung und Prüflog kontrollieren.': 'Check local group support and client diagnostics.',
+        'Aus': 'Off',
+        'Teilweise': 'Partial',
+        'Gemischt': 'Mixed',
+        'Adressen liefern unterschiedliche Ergebnisse': 'Results differ across addresses',
+        'IPv4, IPv6 und alle Backends getrennt prüfen.': 'Check IPv4, IPv6, and each backend separately.',
+        'Basisprüfung nicht bestanden': 'baseline failed',
+        'PQ-Vorgabe nicht überall nachgewiesen': 'PQ policy unconfirmed on one or more addresses',
+        'mindestens ein Urteil ungleich OK': 'at least one service requires attention',
+        'ML-KEM oder SNTRUP': 'ML-KEM or SNTRUP',
+        'PQ-Vorgabe je geprüfter Adresse · ': 'PQ policy per tested address · ',
+        ' erforderlich': ' required',
+        ' nur berichten': ' for information only',
+        'Nur Basisprüfung · PQ und P-256 nicht getestet': 'Baseline only · PQ and P-256 checks disabled',
+        ' · strenge Auswertung': ' · strict mode',
+        ' · Rückgabecode simuliert': ' · simulated exit code',
+        'HANDELN = konkreter Befund. OFFEN = wichtige Messung fehlt. PLANEN = Konfiguration prüfen oder umstellen. OK gilt nur für den Prüfumfang.': 'ACTION = address a finding. UNKNOWN = key evidence is missing. PLAN = schedule a review or change. OK covers only the checks performed.',
+        'Rückgabecode 1 bei ': 'Exit code 1 for ',
+        'jedem offenen oder negativen Urteil und bei unvollständigem Zertifikatspfad.': 'any status other than OK, including incomplete certificate paths.',
+        'fehlgeschlagener Basisprüfung oder verfehlter Pflichtvorgabe. Weitere Befunde separat beachten.': 'a failed baseline or unmet requirement. Review additional findings separately.',
+        'PQ bezeichnet den Post-Quanten-Schlüsselaustausch. Ja erfordert eine erfolgreiche Verbindung. Kein Beleg gilt für die getesteten Verfahren.': 'PQ means post-quantum key exchange. Yes requires a successful handshake. Unproven covers only the algorithms tested.',
+        'Eine bestätigte Identität kann auf einer klassischen Signatur beruhen. Der PQ-Test beweist keine durchgehend quantensichere Verbindung.': 'A verified identity can rely on a classical signature. The PQ test alone cannot establish full quantum resistance.',
+        'P-256 · CA = Zertifizierungsstelle, Server bzw. Host = Signaturschlüssel, Standard = im normalen Austausch, Option = im Zusatztest, Hybrid = nur in Kombination bestätigt.': 'P-256 · CA = certificate authority. Server or Host = signing key. Default = normal exchange. Option = separate test. Hybrid = confirmed only in combination.',
+        'Kein Fund gilt nur für die geprüften Varianten. Ein offener Test belegt keine Schwachstelle.': 'None seen covers only the variants tested. Missing evidence does not establish a vulnerability.',
+        'ML-KEM ist das hier geforderte Post-Quanten-Verfahren. SNTRUP zählt bei SSH als PQ-Nachweis, erfüllt allein aber diese Vorgabe nicht.': 'This policy requires ML-KEM. SNTRUP counts as a post-quantum exchange in SSH but alone cannot meet this policy.',
+        'Der lokal ermittelte Zertifikatspfad kann von Chrome abweichen. Die für den 15.03.2027 angekündigte Chrome-Regel betrifft P-256 bei öffentlichen Zertifizierungsstellen. Private Vertrauensanker sind ausgenommen.': 'Chrome may build a different path. Its planned March 15, 2027 change covers P-256 CA keys in chains to the Chrome Root Store. Locally trusted private roots are outside that change.',
+        'SSH läuft mit -F /dev/null ohne persönliche Konfiguration. Die Prüfung sendet keine Anmeldedaten und kann im Serverlog erscheinen.': 'SSH uses -F /dev/null to ignore personal configuration. These checks send no login credentials and may appear in server logs.',
+        'Die separate Prüfung des Zertifikatspfads benötigt das optionale Python-Paket cryptography ab Version 42 und passende Stammzertifikate.': 'Independent path validation requires the optional Python cryptography package (version 42 or later) and appropriate trusted root certificates.',
+        'Bei den Algorithmustests wurde je Ziel nur die erste aufgelöste Adresse geprüft.': 'Only the first resolved address per service was selected for algorithm checks.',
+        'Die Basisprüfung mit Ablauf-, Widerrufs- und testssl.sh-Befunden ist ausgeschaltet.': 'Baseline checks for expiration, revocation, and testssl.sh findings are disabled.',
+        'Simulierte Befunde · keine Netzwerkverbindung': 'Synthetic data · no network connections',
+    }
+    fragments = (
+        'TLS · lokal testbar  ',
+        'keine bekannte PQ-Gruppe erkannt',
+        'TLS · PQ-Signaturen  ',
+        'keine erkannt',
+        'SSH · lokal testbar  ',
+        'kein bekanntes PQ-Verfahren erkannt',
+        'SSH · PQ-Hostschlüssel  ',
+        'Reihenfolge der Gruppen auf Client und Server prüfen. Ziel ist ',
+        'Mit --check-tools und ',
+        ' einen geeigneten Client wählen.',
+        'im Zusatztest bestätigt',
+        'nur angeboten',
+        'im Standard',
+        'P-256-Hostschlüssel ',
+        'P-256 allein beim Austausch ',
+        'TLS-Gruppen',
+        ' prüfen. Erst alternative Clients testen, dann reines P-256 ablösen.',
+        'ML-KEM oder SNTRUP',
+        'PQ-Vorgabe je geprüfter Adresse · ',
+        ' erforderlich',
+        ' nur berichten',
+        'Nur Basisprüfung · PQ und P-256 nicht getestet',
+        ' · strenge Auswertung',
+        ' · Rückgabecode simuliert',
+        'Rückgabecode 1 bei ',
+        'jedem offenen oder negativen Urteil und bei unvollständigem Zertifikatspfad.',
+        'fehlgeschlagener Basisprüfung oder verfehlter Pflichtvorgabe. Weitere Befunde separat beachten.',
+    )
+
+    def phrase(text):
+        if text in labels:
+            return labels[text]
+        for key in fragments:
+            text = text.replace(key, labels[key])
+        text = re.sub(r'^Zertifikat läuft in (\d+) Tagen ab$', r'Certificate expires in \1 days', text)
+        text = re.sub(r'^Note (\S+) unter (\S+)$', r'Grade \1 below \2', text)
+        return text
+
+    def cell(text):
+        return '+'.join(labels.get(part, part) for part in text.split('+'))
+
+    report['policy'] = phrase(report['policy'])
+    for key in ('exit_reasons', 'notes'):
+        report[key] = [phrase(text) for text in report[key]]
+    report['clients'] = [phrase(text) if text.startswith(('TLS ·', 'SSH ·', 'Simulierte Befunde'))
+                         else text.replace('Basisprüfung · Python ', 'Baseline · Python ', 1)
+                         .replace(' · nicht aufrufbar', ' · unavailable') for text in report['clients']]
+    for service in report['services']:
+        for key in ('status', 'possible', 'standard', 'identity', 'p256'):
+            service[key] = cell(service[key])
+        for finding in service['issues']:
+            for key in ('title', 'action'):
+                finding[key] = phrase(finding[key])
+        service['action'] = issue_verdict(service['issues'])[1]
+        for pair in service['baseline']:
+            pair[0] = labels.get(pair[0], pair[0])
+            if pair[0] in ('Revocation', 'More findings'):
+                pair[1] = labels.get(pair[1], pair[1])
+        for detail in service['details']:
+            for key in ('possible', 'standard', 'identity', 'p256'):
+                detail[key] = [cell(detail[key][0]), detail[key][1]]
+            for pair in detail['fields']:
+                pair[0] = labels.get(pair[0], pair[0])
+                if pair[0] in ('P-256 · Key exchange', 'P-256 · Host key', 'Confirmed PQ',
+                               'PQ with verified identity', 'Diagnostic'):
+                    pair[1] = labels.get(pair[1], pair[1])
+                elif pair[0] == 'PQ signature test':
+                    pair[1] = pair[1].replace(' · Vertrauenskette separat bewerten', ' · check the trust chain separately')
+                elif pair[0] == 'Forced PQ tests':
+                    pair[1] = re.sub(r'^(\d+/\d+) erfolgreich', r'\1 succeeded', pair[1])
 
 
 def save_private_report(path, value):
     """Never expose a partial report to readers or give a new report public permissions."""
     dest = Path(path).expanduser()
     if dest.exists() and not dest.is_file():
-        raise OSError(f'Keine reguläre Ausgabedatei: {dest}')
+        raise OSError(f'Expected a regular output file · {dest}')
     temp = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=dest.parent, delete=False) as stream:
@@ -3636,34 +4074,44 @@ def show_saved_report(args, parser):
     from types import SimpleNamespace
     if (args.hostnames or args.file or args.ssh_host or args.ssh or args.ssh_only or args.demo or
             args.json or args.check_tools or args.pqc_only or args.prepare_testssl or args.strict):
-        parser.error('--from-json nur mit Anzeigeoptionen und optional --html verwenden')
+        parser.error('use --from-json only with display options and optionally --html')
     try:
         data = json.loads(Path(args.from_json).expanduser().read_text(encoding='utf-8'))
         report = data['admin']
-        if report['version'] != SCRIPT_VERSION or report['exit_code'] not in (0, 1):
-            raise ValueError('Versionsnummer oder Rückgabecode')
+        if report['version'] not in ('2.6.0', SCRIPT_VERSION) or report['exit_code'] not in (0, 1):
+            raise ValueError('invalid version or exit code')
         args.pqc_policy = data['pqc']['policy']
         args.strict = report['strict']
         records = data['pqc']['results']
         originals = data['results']
+        legacy = report['version'] == '2.6.0'
+        if legacy:
+            translate_snapshot(report)
         local = []
         for item in originals:
             l = item['local']
             scan = item['testssl']
             local.append(SimpleNamespace(local=SimpleNamespace(host=l['host'],port=l['port'],
-                         tls_version=l['tls_version'],not_after=l['not_after']),
+                         tls_version=l['tls_version'],not_after=l['not_after'],
+                         addresses=l.get('addresses', []), http_detected=l.get('http_detected')),
                          testssl=SimpleNamespace(worst_severity=scan['worst_severity']) if scan else None))
+        if legacy:
+            lookup = {(r.local.host, r.local.port): r.local for r in local}
+            for service in report['services']:
+                baseline = lookup.get((service['host'], service['port'])) if service['protocol'] == 'TLS' else None
+                set_service_metadata(service, baseline, http_mode=data.get('scanner', {}).get('http_mode', 'auto'))
         if args.sort == 'attention':
             report['services'].sort(key=lambda s: STATUS_ORDER.index(s['status']))
+        report['endpoints'] = endpoint_rows(report['services'])
         report['tables'] = detail_tables(report['services'], local, records, args)
-        report['policy'] = 'Gespeicherter Prüflauf · ' + report['policy']
+        report['policy'] = 'Saved run · ' + report['policy']
         report['original_results'] = originals
         print_security_report(report, local, records, args)
         if args.html:
             write_admin_html(Path(args.html).expanduser(), report)
         return 0 if report['demo'] else int(report['exit_code'])
     except (KeyError, AttributeError, TypeError, IndexError, ValueError, RecursionError) as exc:
-        parser.error('Erwartet wird ein vollständiger JSON-Bericht aus Version ' + SCRIPT_VERSION +
+        parser.error('Expected a complete JSON report from version 2.6.0 or ' + SCRIPT_VERSION +
                      ' · ' + plain_text(exc)[:140])
 
 
@@ -3671,55 +4119,59 @@ def main() -> int:
     parser = build_parser()
     global BASE_OPENSSL
     args = parser.parse_args()
+    services = parse_services(args, parser)
+    args.service_types = {}
     if args.list_tables:
-        print("DETAILTABELLEN · Auswahl mit --tables pq,p256,cert oder --tables all")
+        print("DETAIL TABLES · Select with --tables pq,p256,cert or --tables all")
         for key, (label, explanation, _) in TABLE_CATALOG.items():
             print(f"  {key:10}  {label} · {explanation}")
-        print("Die Reihenfolge bleibt erhalten. Mit --details errors nur auffällige Dienste zeigen.")
+        print("Tables appear in the order you specify. Use --details errors to show only services that need attention.")
         return 0
     selected_tables(args, parser)
     if args.width is not None and not 60 <= args.width <= 210:
-        parser.error("--width muss zwischen 60 und 210 liegen")
+        parser.error("--width must be between 60 and 210")
     if args.warn_days < 0 or args.max_details < 1:
-        parser.error("--warn-days muss mindestens 0 sein und --max-details mindestens 1")
+        parser.error("--warn-days must be at least 0 and --max-details must be at least 1")
     if args.pqc_timeout < 1:
-        parser.error("--pqc-timeout muss positiv sein")
+        parser.error("--pqc-timeout must be positive")
     if args.demo and args.check_tools:
-        parser.error("--demo und --check-tools getrennt verwenden")
+        parser.error("use --demo and --check-tools separately")
     if (args.demo or args.check_tools) and (args.hostnames or args.file or args.ssh_host or args.prepare_testssl):
-        parser.error("Für --demo oder --check-tools keine Ziele oder Updates angeben")
+        parser.error("omit targets and updates when using --demo or --check-tools")
     if args.demo and (args.ssh_only or args.pqc == 'off' or args.pqc_only):
-        parser.error("--demo zeigt ein festes Beispiel mit TLS und SSH")
+        parser.error("--demo uses a fixed example with both TLS and SSH")
     if args.raw_details and args.details == "none":
-        parser.error("--raw-details benötigt --details errors oder all")
+        parser.error("--raw-details requires --details errors or --details all")
     outputs = [Path(p).expanduser().resolve() for p in (args.html,args.json) if p]
     inputs = [Path(p).expanduser().resolve() for p in (args.pqc_known_hosts,args.pqc_ca_file,args.file,args.from_json,__file__) if p]
     if len(set(outputs)) != len(outputs) or set(inputs).intersection(outputs):
-        parser.error("Für Ein- und Ausgaben unterschiedliche Dateien verwenden")
+        parser.error("use a separate file for each input and output")
     if args.from_json:
         return show_saved_report(args, parser)
     tool_paths(args)
     BASE_OPENSSL = args.pqc_openssl
     if args.check_tools:
         caps, labels = read_clients(args, True, True)
-        print("LOKALE PRÜFCLIENTS · keine Serververbindung")
+        print("LOCAL TOOLS · No server connections")
         print("Python", sys.version.split()[0], "·", ssl.OPENSSL_VERSION)
         for label in labels:
             print(plain_text(label))
         try:
             from cryptography.x509.verification import PolicyBuilder
-            print("Lokale Zertifikatspfadprüfung verfügbar.")
+            print("Local certificate path validation is available.")
         except (ImportError, OSError):
-            print("Optionales cryptography >= 42 fehlt. Nur gesendete Zertifikate werden auf P-256 untersucht.")
+            print("The optional cryptography package (version 42 or later) is unavailable. Only certificates sent by the server will be checked for P-256.")
         return 0 if (any(g.lower() in caps['tls_groups'] for g in TLS_PQ_GROUPS)
                      and any(g in caps['ssh_kex'] for g in (SSH_MLKEM_KEX if args.pqc_policy == 'nist' else SSH_PQ_KEX))) else 1
     if args.demo:
         results, pq_results, clients = example_report(args)
+        args.service_types = {(r['protocol'], r['host'], r['port']): r.get('service_type', r['protocol'])
+                              for r in sorted(pq_results, key=lambda r: r['host'] != pq_results[0]['host'])}
         finish_reports(results, pq_results, args, clients, {}, None, None)
         return 0
     for path in (args.pqc_known_hosts,args.pqc_ca_file):
         if path and not (os.path.isfile(path) and os.access(path, os.R_OK)):
-            parser.error(f"Vertrauensdatei nicht lesbar: {path}")
+            parser.error(f"cannot read trust file {path}")
     hosts = load_hostnames(args.hostnames, args.file)
     if not 1 <= args.ssh_port <= 65535 or args.pqc_timeout < 1:
         parser.error("invalid SSH port or PQC timeout")
@@ -3730,18 +4182,32 @@ def main() -> int:
     ssh_hosts = load_hostnames((hosts if args.ssh or args.ssh_only else []) + args.ssh_host, None)
     for host in hosts + ssh_hosts:
         if host.startswith('-') or re.search(r'[\s/\\@?#=%\x00-\x1f]', host) or '://' in host:
-            parser.error("Nur Hostname oder IP ohne URL, Benutzer oder Port angeben")
+            parser.error("enter a hostname or IP address without a URL scheme, username, or port")
         if ':' in host:
             import ipaddress
             try:
                 ipaddress.IPv6Address(host)
             except ValueError:
-                parser.error("Den Port mit --port oder --ssh-port setzen")
+                parser.error("specify the port in --services, --port or --ssh-port")
     if not hosts and not ssh_hosts and not args.prepare_testssl:
         parser.error("provide at least one target")
-    tls_hosts = [] if args.ssh_only else hosts
-    original_hosts = [] if args.pqc_only or args.ssh_only else tls_hosts
-    if not original_hosts and not args.prepare_testssl:
+    # A requested list replaces the implicit TLS target. Each address is
+    # checked by the appropriate protocol, with the original service label
+    # retained for reporting. Identical targets are processed only once.
+    if services:
+        for host in hosts:
+            for port, label in services.items():
+                protocol = 'SSH' if label == 'SSH' else 'TLS'
+                args.service_types[protocol, host, port] = label
+    else:
+        if not args.ssh_only:
+            for host in hosts:
+                args.service_types['TLS', host, args.port] = 'TLS'
+        for host in ssh_hosts:
+            args.service_types['SSH', host, args.ssh_port] = 'SSH'
+    tls_targets = [(host, port) for proto, host, port in args.service_types if proto == 'TLS']
+    baseline_targets = [] if args.pqc_only else tls_targets
+    if not baseline_targets and not args.prepare_testssl:
         args.tls_scan = "off"
     testssl_engine = validate_args(parser, args, hosts or ssh_hosts)
     testssl_path = testssl_engine.path if testssl_engine else None
@@ -3797,14 +4263,17 @@ def main() -> int:
     results: list[HostResult] = []
     revocation_cache = RevocationCache()
 
-    for host in original_hosts:
+    for host, port in baseline_targets:
+        label = args.service_types['TLS', host, port]
+        http_mode = ('yes' if label == 'HTTPS' else 'no') if services else args.http_mode
         if args.progress:
-            print(f"[local] {host}:{args.port}", file=sys.stderr)
+            print(f"[local] {host}:{port}", file=sys.stderr)
         local = check_local(
             host,
-            args.port,
+            port,
             timeout=args.timeout,
             do_ping=not args.no_ping,
+            skip_http=http_mode == 'no',
             revocation_mode=args.revocation,
             revocation_timeout=args.revocation_timeout,
             revocation_max_download_bytes=(
@@ -3817,13 +4286,13 @@ def main() -> int:
         if args.tls_scan != "off" and local.dns and local.tcp:
             if args.progress:
                 print(
-                    f"[testssl.sh:{args.tls_scan}] {host}:{args.port}",
+                    f"[testssl.sh:{args.tls_scan}] {host}:{port}",
                     file=sys.stderr,
                 )
             assert testssl_path is not None
-            if args.http_mode == "yes":
+            if http_mode == "yes":
                 assume_http = True
-            elif args.http_mode == "no":
+            elif http_mode == "no":
                 assume_http = False
             else:
                 assume_http = local.http_detected is True
@@ -3831,13 +4300,13 @@ def main() -> int:
             if args.progress:
                 detected = "HTTP" if assume_http else "generic TLS"
                 print(
-                    f"[service] {host}:{args.port}: {detected}",
+                    f"[service] {host}:{port}: {detected}",
                     file=sys.stderr,
                 )
 
             scan = run_testssl(
                 host,
-                args.port,
+                port,
                 testssl_path=testssl_path,
                 mode=args.tls_scan,
                 timeout=args.scan_timeout,
@@ -3852,13 +4321,12 @@ def main() -> int:
     pq_results = []
     capabilities, clients = {}, []
     if args.pqc != "off":
-        capabilities, clients = read_clients(args, bool(tls_hosts), bool(ssh_hosts))
-        for host in tls_hosts:
-            pq_results.extend(pq_scan_endpoint("TLS", host, args.port, args, capabilities))
-        for host in ssh_hosts:
-            pq_results.extend(pq_scan_endpoint("SSH", host, args.ssh_port, args, capabilities))
-    if original_hosts:
-        clients.insert(0, f'Basisprüfung · Python {sys.version.split()[0]} · {ssl.OPENSSL_VERSION} · {BASE_OPENSSL}')
+        has_ssh = any(protocol == "SSH" for protocol, _, _ in args.service_types)
+        capabilities, clients = read_clients(args, bool(tls_targets), has_ssh)
+        for protocol, host, port in args.service_types:
+            pq_results.extend(pq_scan_endpoint(protocol, host, port, args, capabilities))
+    if baseline_targets:
+        clients.insert(0, f'Baseline · Python {sys.version.split()[0]} · {ssl.OPENSSL_VERSION} · {BASE_OPENSSL}')
     return finish_reports(results, pq_results, args, clients, capabilities, testssl_engine, testssl_path)
 
 
@@ -3890,7 +4358,8 @@ def finish_reports(results, pq_results, args, clients, capabilities, testssl_eng
                 "min_grade": args.min_grade,
                 "fail_severity": args.fail_severity,
                 "fail_on_scan_warning": args.fail_on_scan_warning,
-                "http_mode": args.http_mode,
+                "http_mode": "by-service" if args.services else args.http_mode,
+                "services": list(dict.fromkeys(f"{item['service_type']}:{item['port']}" for item in report['services'])),
                 "revocation_policy": args.revocation,
                 "revocation_timeout": args.revocation_timeout,
                 "revocation_max_download_mib": args.revocation_max_download_mib,
@@ -3913,5 +4382,5 @@ if __name__ == "__main__":
     except BrokenPipeError:
         raise SystemExit(1)
     except (OSError, UnicodeError) as exc:
-        print("Ein-/Ausgabefehler · " + plain_text(exc), file=sys.stderr)
+        print("Input/output error · " + plain_text(exc), file=sys.stderr)
         raise SystemExit(2)

@@ -1,0 +1,40 @@
+# Local development
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+.DS_Store
+*.swp
+*~
+
+# Local target lists and output
+/hosts
+/webhosts
+/sshhosts
+/targets
+/reports/
+/private/
+/inventory/
+*.log
+*.txt
+*.csv
+*.json
+*.jsonl
+*.html
+*.bundle
+!examples/example_output.txt
+
+# Trust material and private keys
+known_hosts*
+id_rsa*
+id_ecdsa*
+id_ed25519*
+*.crt
+*.cer
+*.key
+*.pem
+*.p12
+*.pfx

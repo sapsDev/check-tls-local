@@ -1,0 +1,130 @@
+SAMPLE DATA · No servers contacted
+SERVICE CHECK 2.6.1 | 2026-12-16T22:07:08+00:00
+5 services · 5 endpoints
+PQ policy per tested address · ML-KEM required · simulated exit code
+
+LEGEND
+  X ACTION   Address a finding
+  ! PLAN     Schedule a review or change
+  ? UNKNOWN  Key evidence is missing
+  + OK       No action needed for these checks
+No. links each service to its details. Multiple addresses share the same service number.
+Service = configured or detected type. A TLS handshake alone cannot verify application behavior.
+PQ support = can a compatible client complete a post-quantum key exchange?
+Yes = handshake confirmed. Offered = advertised only. Unproven = no successful PQ exchange in these tests.
+This policy requires ML-KEM for post-quantum key exchange.
+Default = key exchange chosen by the test client. Identity = did that connection verify the server?
+P-256 = elliptic curve flagged for review. CA = certificate authority. Option = confirmed in a separate test.
+Results apply only to the algorithms tested. A post-quantum key exchange can use a classical server signature.
+The SSH test ignores personal configuration. Use --pqc-known-hosts to verify server identity.
+Grade = testssl.sh rating. Left = days until certificate expiration. Both apply to the hostname and port.
+
+ENDPOINT SUMMARY
+X 1 ACTION   ? 1 UNKNOWN   ! 2 PLAN   + 1 OK
+
+1 OVERVIEW
+No.  Host             Service  IP address    Family:Port  Status     PQ support  Default      Identity    P-256        Grade  Left  Next step
+───  ───────────────  ───────  ────────────  ───────────  ─────────  ──────────  ───────────  ──────────  ───────────  ─────  ────  ─────────────────────
+1    web.example      HTTPS    192.0.2.10    IPv4:443     X ACTION   + Yes       + PQ         + Verified  X CA+Server  A+     64d   Replace key and chain
+2    web.example      POP3S    192.0.2.10    IPv4:995     ! PLAN     + Yes       ! Classical  + Verified  i None seen  A+     64d   Check preferences
+3    web.example      SSH      192.0.2.10    IPv4:22      + OK       + Yes       + PQ         + Verified  i None seen  –      –     No action needed
+4    archive.example  HTTPS    192.0.2.12    IPv4:443     ! PLAN     ! Unproven  ! Classical  + Verified  i None seen  A+     64d   Check PQ support
+5    vpn.example      SSH      2001:db8::14  IPv6:22      ? UNKNOWN  ? Unknown   ? Unknown    ? Unknown   ? Unknown    –      –     Check network path
+3/5 address checks met the PQ policy. Of those, 3 verified the server identity.
+Exit code 1 · PQ policy unconfirmed on one or more addresses.
+Only required checks affect the exit code. Use --strict to include every status.
+
+2 NEXT STEPS · --tables actions
+Which action takes priority?
+No.  Priority   Finding                             Next step
+───  ─────────  ──────────────────────────────────  ────────────────────────────────────────────────────────────────────────────────────────
+1    X ACTION   P-256 CA key in the verified path   Check the chain with your certificate authority. Plan a chain with no P-256 issuer keys.
+1    X ACTION   Server uses a P-256 key             Generate a new server key such as P-384, then reissue and deploy the certificate.
+5    ? UNKNOWN  Connection timed out                Check the network path and retry with a longer --pqc-timeout.
+2    ! PLAN     PQ available, classical by default  Check group preferences on both ends. Aim for X25519MLKEM768.
+4    ! PLAN     No PQ exchange confirmed            Check TLS 1.3 and the X25519MLKEM768 group on the TLS endpoint.
+
+3 KEY EXCHANGE · --tables pq
+What worked on each address? Default shows the test client’s choice. Verified identity must come from the same PQ connection.
+No.  IP address    Default                Confirmed PQ           With verified identity  Classical possible
+───  ────────────  ─────────────────────  ─────────────────────  ──────────────────────  ──────────────────
+1    192.0.2.10    X25519MLKEM768         X25519MLKEM768         X25519MLKEM768          Unproven
+2    192.0.2.10    X25519                 X25519MLKEM768         X25519MLKEM768          Yes
+3    192.0.2.10    mlkem768x25519-sha256  mlkem768x25519-sha256  mlkem768x25519-sha256   Unproven
+4    192.0.2.12    X25519                 Unproven               unproven                Yes
+5    2001:db8::14  –                      Unknown                unproven                Unknown
+
+4 P-256 USAGE · --tables p256
+Where did we observe P-256? Hybrid also uses ML-KEM. Key exchange shows standalone P-256 only.
+No.  IP address    Key exchange  Server or host key  Certificate authority  Hybrid confirmed
+───  ────────────  ────────────  ──────────────────  ─────────────────────  ────────────────
+1    192.0.2.10    unproven      Yes                 In local path          –
+2    192.0.2.10    unproven      None seen           None seen              –
+3    192.0.2.10    unproven      unproven            –                      –
+4    192.0.2.12    unproven      None seen           None seen              –
+5    2001:db8::14  unknown       unknown             –                      –
+
+5 CERTIFICATE CHAIN · --tables cert
+Which key belongs to whom? Verified identifies a locally validated path. Sent alone does not establish trust.
+No.  IP address  Role          Key    Evidence  Certificate name
+───  ──────────  ────────────  ─────  ────────  ──────────────────
+1    192.0.2.10  Server        P-256  Verified  CN=web.example
+1    192.0.2.10  Intermediate  P-256  Verified  CN=Demo Issuer
+1    192.0.2.10  Root          P-384  Verified  CN=Demo Root
+2    192.0.2.10  Server        P-384  Verified  CN=web.example
+2    192.0.2.10  Intermediate  P-384  Verified  CN=Demo Issuer
+2    192.0.2.10  Root          P-384  Verified  CN=Demo Root
+4    192.0.2.12  Server        P-384  Verified  CN=archive.example
+4    192.0.2.12  Intermediate  P-384  Verified  CN=Demo Issuer
+4    192.0.2.12  Root          P-384  Verified  CN=Demo Root
+
+6 SERVER IDENTITY · --tables identity
+Did the client verify the server? The signature identifies the server. Key exchange protects confidentiality.
+No.  IP address    Server signature        Default identity  PQ signature test
+───  ────────────  ──────────────────────  ────────────────  ─────────────────
+1    192.0.2.10    ecdsa_secp256r1_sha256  Verified          Not tested
+2    192.0.2.10    ecdsa_secp384r1_sha384  Verified          Not tested
+3    192.0.2.10    ssh-ed25519             Verified          Not tested
+4    192.0.2.12    ecdsa_secp384r1_sha384  Verified          Not tested
+5    2001:db8::14  –                       Unknown           Not tested
+
+7 SSH HOST KEYS · --tables ssh
+Which key did the server present? Verify fingerprints independently. A handshake does not prove user access.
+No.  IP address    Host key     Trust     Fingerprint
+───  ────────────  ───────────  ────────  ───────────────────
+3    192.0.2.10    ssh-ed25519  Verified  SHA256:ExampleValue
+5    2001:db8::14  –            Unknown   –
+
+8 WEB AND TLS · --tables tls
+How did the baseline checks perform? The grade and remaining certificate lifetime apply to the hostname and port.
+No.  Python TLS  Grade  Expires     Left  Revocation              Worst finding
+───  ──────────  ─────  ──────────  ────  ──────────────────────  ─────────────
+1    TLSv1.3     A+     2027-02-18  64d   No revocation reported  -
+2    TLSv1.3     A+     2027-02-18  64d   No revocation reported  -
+4    TLSv1.3     A+     2027-02-18  64d   No revocation reported  -
+
+9 ERRORS AND NOTES · --tables findings
+What explains the assessment? Full diagnostics are available in the raw data.
+No.  IP address    Source           Message
+───  ────────────  ───────────────  ─────────────────────────────────────
+2    192.0.2.10    Forced PQ tests  1/1 succeeded
+4    192.0.2.12    Forced PQ tests  0/1 succeeded · 1× handshake alert 40
+5    2001:db8::14  Diagnostic       Timeout
+
+10 HANDSHAKE ATTEMPTS · --tables probes
+How did each attempt end? A rejection or timeout alone cannot rule out support.
+No.  IP address    Test            Outcome             Negotiated             Identity
+───  ────────────  ──────────────  ──────────────────  ─────────────────────  ────────
+1    192.0.2.10    Default         Connected           X25519MLKEM768         Verified
+2    192.0.2.10    Default         Connected           X25519                 Verified
+2    192.0.2.10    X25519MLKEM768  Connected           X25519MLKEM768         Verified
+3    192.0.2.10    Default         Connected           mlkem768x25519-sha256  Verified
+4    192.0.2.12    Default         Connected           X25519                 Verified
+4    192.0.2.12    X25519MLKEM768  handshake alert 40  –                      –
+5    2001:db8::14  Default         timeout             –                      –
+
+SCOPE
+Synthetic data · no network connections
+Chrome may build a different path. Its planned March 15, 2027 change covers P-256 CA keys in chains to the Chrome Root Store. Locally trusted private roots are
+outside that change.
+SSH uses -F /dev/null to ignore personal configuration. These checks send no login credentials and may appear in server logs.
