@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from .decisions import action_advice, alert_rows, classical_summary, layer_rows, trial_summary
 from .evidence import certificate_rows, probe_rows, report_short_error
 from .exchange import exchange_view, group_result, p256_version, protocol_used
 from .model import KNOWN_SEVERITIES
 from .probes import SSH_PQ_KEX, TLS_PQ_GROUPS
 from .runtime import plain_text
 
-ISSUE_TAG = {"bad": "X ACTION", "unknown": "? UNKNOWN", "warn": "! PLAN", "info": "i Info"}
+ISSUE_TAG = {"bad": "X ACTION", "unknown": "? UNKNOWN", "warn": "! REVIEW", "info": "i Info"}
 ADDRESS = ["No.", "IP address", "Host", "Service:Port"]
 SERVICE = ["No.", "Host", "Service:Port"]
 GROUP_HELP = (
@@ -17,6 +18,30 @@ GROUP_HELP = (
     "See Verified PQ groups for trust checks."
 )
 TABLE_CATALOG = {
+    "actions": (
+        "Next steps by service",
+        "Start with ACTION. Host rows apply to the hostname and port. Rows with an IP describe one endpoint. Optional P-256 support alone needs no change.",
+        ADDRESS + ["Priority", "Finding", "What to do", "How to verify"],
+    ),
+    "routes": (
+        "TLS · PQ exchange without P-256",
+        "Both goals require one verified connection with PQ exchange and no P-256 in the exchange, server key or locally verified certificate path. Proof names that attempt. The restricted test requests both. The last column shows any extra classical test, which cannot prove PQ.",
+        ADDRESS
+        + [
+            "Both work",
+            "Both auto",
+            "Proof",
+            "Restricted test",
+            "Restricted signature",
+            "Test details",
+            "Classical without P-256",
+        ],
+    ),
+    "layers": (
+        "Automatic connection by layer",
+        "Read down each address. The key exchange establishes secrets. The signature authenticates the server. TLS path checks use this scanner’s trust store. Data encryption is a separate step.",
+        ADDRESS + ["Layer", "Observed", "Meaning"],
+    ),
     "baseline": (
         "Network and TLS checks",
         "One result per hostname and port. DNS shows local name resolution. A dash under CNAME means no alias recorded. "
@@ -72,7 +97,7 @@ TABLE_CATALOG = {
     "p256": (
         "P-256 key exchange and signing keys",
         "TLS 1.2 and 1.3 test standalone P-256. Auto = negotiated on the first connection. "
-        "Extra test = used only when requested separately. Passed = connection succeeded. The hybrid column requires both P-256 and ML-KEM.",
+        "Extra test = worked on request. This alone needs no change. The hybrid column combines P-256 and ML-KEM. See layers for actual use.",
         ADDRESS
         + [
             "P-256 exchange",
@@ -97,11 +122,6 @@ TABLE_CATALOG = {
             "Revocation",
             "Issuer",
         ],
-    ),
-    "actions": (
-        "Next steps",
-        "Which action takes priority? Numbers refer to the overview.",
-        ["No.", "Priority", "Finding", "Next step"],
     ),
     "cert": (
         "Certificate chain",
@@ -137,6 +157,11 @@ TABLE_CATALOG = {
         "Errors and notes",
         "Baseline failures and warnings apply to the hostname and port. Address-specific errors include an IP. Use --raw-details for full diagnostics.",
         ADDRESS + ["Source", "Message"],
+    ),
+    "alerts": (
+        "TLS alerts by test",
+        "Each alert describes one type of handshake attempt. A failed signature test can coexist with a successful PQ exchange. Use probes for individual attempts.",
+        ADDRESS + ["Test", "TLS alert", "Count", "Meaning"],
     ),
     "probes": (
         "Handshake attempts",
@@ -365,29 +390,50 @@ def detail_tables(services, results, pq_results, args):
     local = {(r.local.host, r.local.port): r for r in results}
     index = {(r["protocol"], r["host"], r["port"], r["address"]): r for r in pq_results}
     all_details = args.details == "all"
-    names = args.tables or [
-        k for k in TABLE_CATALOG if all_details or k not in ("identity", "probes")
-    ]
+    names = args.tables or (
+        list(TABLE_CATALOG)
+        if all_details
+        else [
+            "actions",
+            "routes",
+            "layers",
+            "baseline",
+            "pq",
+            "p256",
+            "validity",
+            "ssh",
+            "alerts",
+            "findings",
+        ]
+    )
     data = {k: [] for k in names}
 
     def append(k, *cells):
         if k in data:
             data[k].append([plain_text(v) for v in cells])
 
-    actions = {}
+    actions = []
     for num, service in enumerate(services, 1):
         if not all_details and service["status"] == "OK":
             continue
         proto, host, port = service["protocol"], service["host"], service["port"]
         target = [host, f"{service['service_type']}:{port}"]
         base = local.get((host, port)) if proto == "TLS" else None
-        for issue in service["issues"]:
+        details = {d["address"]: d for d in service["details"]}
+        views = {ip: exchange_view(index[proto, host, port, ip], d) for ip, d in details.items()}
+        for issue in service["issues"] if "actions" in data else ():
+            if issue["tone"] == "info":
+                continue
             tag = ISSUE_TAG[issue["tone"]]
+            ip = issue["address"]
+            record = index.get((proto, host, port, ip))
+            info = views.get(ip, {})
             title = issue["title"]
-            if issue["address"] and len(service["details"]) > 1:
-                title += " (" + issue["address"] + ")"
-            item = (tag, title, issue["action"])
-            actions.setdefault(item, []).append(str(num))
+            if issue["code"] == "NO_PQ" and info:
+                title += " · " + info["pq_result"]
+            advice = action_advice(issue, record, info)
+            cells = (num, ip or "Host", *target, tag, title, *advice)
+            actions.append(("X?!i".index(tag[0]), issue.get("rank", 99), cells))
         if base:
             b = dict(service["baseline"])
             loc = base.local
@@ -434,7 +480,23 @@ def detail_tables(services, results, pq_results, args):
             fields = dict(d["fields"])
             default = r.get("default_probe") or {}
             fallback = {"YES": "Yes", "NOT_PROVEN": "Not seen"}.get(r.get("fallback"), "Unknown")
-            info = exchange_view(r, d)
+            info = views[ip]
+            if proto == "TLS" and "routes" in data:
+                append(
+                    "routes",
+                    *who,
+                    info["combined_works"],
+                    info["combined_auto"],
+                    info["combined_proof"],
+                    *trial_summary(r),
+                    classical_summary(r),
+                )
+            if "layers" in data:
+                for row in layer_rows(r, info):
+                    append("layers", *who, *row)
+            if "alerts" in data:
+                for row in alert_rows(r):
+                    append("alerts", *who, *row)
             append(
                 "pq",
                 *who,
@@ -488,10 +550,8 @@ def detail_tables(services, results, pq_results, args):
             if "probes" in data:
                 for cells in _probe_cells(r):
                     append("probes", *who, *cells)
-    for (tag, title, action), numbers in sorted(
-        actions.items(), key=lambda e: "X?!i".index(e[0][0][0])
-    ):
-        append("actions", ", ".join(dict.fromkeys(numbers)), tag, title, action)
+    for _, _, cells in sorted(actions, key=lambda item: item[:2]):
+        append("actions", *cells)
     tables = []
     for key, rows in data.items():
         if rows or args.tables:

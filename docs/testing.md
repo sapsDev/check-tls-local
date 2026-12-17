@@ -1,16 +1,16 @@
 # Testing and release checks
 
-## What was tested for 2.8.1
+## Test scope for 2.9.0
 
-On Linux x86-64, 99 tests passed without skips on each of CPython 3.9.25, 3.10.22, 3.11.18, 3.12.16, 3.13.5, 3.14.11 and 3.15.3. Each run included the optional cryptography library. The single-file demo and report replay also ran with Python site packages disabled.
+All 126 tests passed on Linux x86-64 with CPython 3.9.25, 3.10.22, 3.11.18, 3.12.16, 3.13.5, 3.14.11 and 3.15.3. The tests cover executable selection, missing capabilities, protocol-specific checks and stopping before network access with `--require-ready`.
 
-The tests start short-lived TLS and SSH listeners on 127.0.0.1 with temporary keys. One test runs two TLS listeners with different algorithm choices and one SSH server simultaneously. Another checks the certificate dates and identity of a direct TLS service on a custom mail port. No production endpoints or mail accounts are involved.
+The suite uses short-lived TLS and SSH listeners on 127.0.0.1 with temporary keys. It tests automatic and restricted TLS handshakes, trust paths, separate services on one host and SSH host key verification. No production endpoints or mail accounts are involved.
 
-The tests cover report escaping, IPv6 display, missing tools, incorrect SSH host keys, timeouts, invalid arguments and output file handling. The release checks additionally reopened synthetic 2.6.0, 2.6.1, 2.7.0 and 2.8.0 reports with all fourteen detail table selections on each interpreter. The baseline tests cover skipped checks, trust failures, ping settings in older reports, expiry thresholds, grading failures and mixed TLS and SSH services. The same hostname and port share a baseline even when several IP addresses respond.
+Report checks cover IPv6 display, TLS alerts, skipped measurements, identity, expiry and grading. When reviewing a release, compare the automatic result with individual attempts. Confirm that **Both work** requires one verified connection meeting both goals. Reopen older reports to check that their recorded decisions and exit codes survive.
 
 | Target | Evidence and remaining work |
 |---|---|
-| Linux | Native tests and seven Python versions completed. |
+| Linux | Full suite run natively on seven Python versions. Replayed 2.6.0 through 2.8.1 fixtures and checked the single-file release. |
 | macOS | Homebrew discovery and platform options covered in code. Run the native GitHub Actions job and verify the installed clients. |
 | Windows | Path quoting, client discovery and console behavior tested with simulated settings. Native PowerShell and client runs are pending. |
 | Solaris 11.4 | Ping arguments and the file-lock fallback tested in isolation. Native execution on the target system is pending. |
@@ -25,13 +25,14 @@ Run from the repository root. On Windows replace `python3` with `py -3`.
 
 ```sh
 python3 --version
-python3 check_tls_local.py --check-tools
+python3 check_tls_local.py --check-tools --services https --test-without-p256
+python3 check_tls_local.py --check-tools --services ssh
 python3 -m unittest discover -v
 python3 tools/build.py
 python3 dist/check-tls-local.pyz --demo --tables all --no-color
 ```
 
-The builder includes the launcher, Python modules and license. It uses fixed timestamps and line endings so identical source trees generate the same archive. It does not package Python, credentials, reports, tests, third-party clients or dependencies.
+A local tools check can return 1 if an exchange is unavailable. Inspect the reason and run the test suite to see which tests apply. The builder includes the launcher, Python modules and license. It uses fixed timestamps and line endings so identical source trees generate the same archive. It does not package Python, credentials, reports, tests, third-party clients or dependencies.
 
 ## Native Solaris 11.4 check
 
@@ -42,7 +43,7 @@ uname -a
 python3 -c 'import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION)'
 work=$(mktemp -d) || exit 1
 python3 check_tls_local.py --demo --json "$work/demo.json" --details none
-python3 check_tls_local.py --from-json "$work/demo.json" --tables pq,cert,ssh --html "$work/demo.html"
+python3 check_tls_local.py --from-json "$work/demo.json" --tables routes,layers,alerts,pq,cert,ssh --html "$work/demo.html"
 ```
 
 Check that all three service types are present in the overview, that the detail tables use the same numbers and that the terminal contains plain text. If an algorithm is missing, compare the selected programs in `--check-tools` with the local installation. A missing client capability cannot establish server behavior.

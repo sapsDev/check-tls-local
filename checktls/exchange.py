@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 
+from .decisions import connection_answers
 from .evidence import report_short_error
 from .probes import pq_is_p256_group
 
@@ -87,7 +88,7 @@ def exchange_view(record, detail):
             "Handshake failed (40)": "Failed (40)",
             "Version rejected (70)": "Failed (70)",
         }.get(alert, result)
-    return dict(
+    info = dict(
         negotiated_protocol=protocol_used(default, record["protocol"]),
         auto_exchange=detail["group"],
         auto_exchange_tone=detail["standard"][1],
@@ -98,6 +99,8 @@ def exchange_view(record, detail):
         pq_trials=f"{passed}/{len(forced)}" if forced else "–",
         pq_failures=", ".join(f"{n}× {reason}" for reason, n in sorted(failures.items())) or "–",
     )
+    info.update(connection_answers(record, info))
+    return info
 
 
 def p256_version(record, key):
@@ -122,9 +125,9 @@ def p256_overview(record, detail, issues):
     """Keep negotiated groups and signing keys independent, even for hybrid TLS."""
     state = record.get("p256_kex", "UNKNOWN")
     label, tone = {
-        "CONFIRMED": ("Extra test", "warn"),
-        "DEFAULT": ("Automatic", "bad"),
-        "OFFERED": ("Offered", "warn"),
+        "CONFIRMED": ("Extra test", "info"),
+        "DEFAULT": ("Automatic", "warn"),
+        "OFFERED": ("Offered", "info"),
         "NOT_PROVEN": ("Not seen", "info"),
     }.get(state, ("Unknown", "unknown"))
     if state == "CONFIRMED" and record["protocol"] == "TLS":
@@ -154,7 +157,10 @@ def p256_overview(record, detail, issues):
         elif "P256_CA_SENT" in codes:
             active.append("CA sent")
         if active:
-            keys, key_tone = "+".join(active), "bad" if codes & {"P256_CA", "P256_LEAF"} else "warn"
+            keys, key_tone = (
+                "+".join(active),
+                "warn" if codes & {"P256_CA", "P256_LEAF"} else "info",
+            )
         elif "CHAIN_LIMIT" in codes or not (record.get("default_probe") or {}).get("complete"):
             keys, key_tone = "Unknown", "unknown"
     return dict(

@@ -16,11 +16,17 @@ def report_endpoint(key):
     return f"{protocol} {endpoint}"
 
 
-STATUS_ORDER = ("ACTION", "UNKNOWN", "PLAN", "OK")
-STATUS_TONE = {"ACTION": "bad", "UNKNOWN": "unknown", "PLAN": "warn", "OK": "good"}
-TONE_STATUS = {tone: status for status, tone in STATUS_TONE.items()}
+STATUS_ORDER = ("ACTION", "UNKNOWN", "REVIEW", "PLAN", "OK")
+STATUS_TONE = {
+    "ACTION": "bad",
+    "UNKNOWN": "unknown",
+    "PLAN": "warn",
+    "REVIEW": "warn",
+    "OK": "good",
+}
+TONE_STATUS = {tone: status for status, tone in STATUS_TONE.items() if status != "PLAN"}
 ADDRESS_FIELDS = ("possible", "standard", "identity", "p256")
-POLICY_DATE = "2026-12-16"
+POLICY_DATE = "2026-12-17"
 
 
 SHORT_ACTION = {
@@ -36,10 +42,17 @@ SHORT_ACTION = {
     "CERT": "Check certificate",
     "P256_CA": "Review CA chain",
     "P256_CA_SENT": "Check chain",
-    "P256_LEAF": "Replace server key",
+    "P256_LEAF": "Check alternate certificate",
     "P256_HOST": "Replace host key",
-    "P256_KEX": "Phase out P-256",
+    "P256_KEX": "Check group preferences",
     "NO_PQ": "Check PQ support",
+    "RENEW_SOON": "Check renewal job",
+    "P256_HYBRID": "Check hybrid group",
+    "FREE_TRIAL": "Review restricted test",
+    "CLIENT_GROUP": "Check local OpenSSL",
+    "P256_UNKNOWN": "Check P-256 test",
+    "PQ_TRUST": "Check PQ identity",
+    "POLICY_TRUST": "Verify required group",
     "CLIENT": "Check test client",
     "INCONCLUSIVE": "Retry test",
     "DEFAULT_CLASSIC": "Check preferences",
@@ -66,7 +79,7 @@ def issue_verdict(issues):
     if top["code"] in {"P256_CA", "P256_LEAF"}:
         codes = {item["code"] for item in issues}
         if {"P256_CA", "P256_LEAF"} <= codes:
-            action = "Replace key and chain"
+            action = "Check certificate options"
         elif {"P256_CA_SENT", "P256_LEAF"} <= codes:
             action = "Review key and chain"
     return TONE_STATUS[top["tone"]], action
@@ -130,6 +143,10 @@ def endpoint_rows(services, records, results):
                 row.update(p256_overview(record, detail, service["issues"]))
             else:
                 row.update(
+                    pq_works="–",
+                    pq_auto="–",
+                    free_works="–",
+                    free_auto="–",
                     pq_result="Off",
                     pq_result_tone="muted",
                     auto_exchange="–",
@@ -145,11 +162,28 @@ def endpoint_rows(services, records, results):
                     if finding["code"] != "MIXED" and finding["address"] in ("", address)
                 ]
                 row["status"], row["action"] = issue_verdict(relevant)
+            if detail and row["action"] in (
+                "Phase out P-256",
+                "Replace key and chain",
+                "Replace server key",
+                "Check certificate options",
+                "Check alternate certificate",
+            ):
+                if row["free_auto"] == "Yes":
+                    row["action"] = "Review optional P-256"
+                elif row["combined_works"] == "Yes":
+                    row["action"] = "Check automatic selection"
+                elif record.get("p256_free_probe"):
+                    row["action"] = "Check alternative path"
+                else:
+                    row["action"] = "Test without P-256"
             if row["action"] == "Check PQ support":
-                if row["pq_result"] == "Failed (70)":
+                if row["protocol"] == "SSH":
+                    row["action"] = "Check SSH KexAlgorithms"
+                elif row["pq_result"] == "Failed (70)":
                     row["action"] = "Check TLS 1.3"
                 elif row["pq_result"] == "Failed (40)":
-                    row["action"] = "Check TLS groups"
+                    row["action"] = "Check X25519MLKEM768"
             row.update(
                 pq_policy_met=detail["meets_policy"] if detail else None,
                 pq_policy_verified=detail["meets_verified_policy"] if detail else None,
@@ -186,7 +220,8 @@ def _prioritize(issues):
         unique.setdefault((item["code"], item["address"]), item)
 
     def priority(item):
-        return (item["code"] == "CHAIN_LIMIT", tuple(TONE_STATUS).index(item["tone"]), item["rank"])
+        level = {"bad": 0, "unknown": 1, "warn": 2, "info": 4}[item["tone"]]
+        return (3 if item["code"] == "CHAIN_LIMIT" else level, item["rank"])
 
     return sorted(unique.values(), key=priority)
 
@@ -290,7 +325,7 @@ def build_admin_report(results, pq_results, args, clients):
         )
     if any(i["code"].startswith("P256_CA") for service in services for i in service["issues"]):
         notes.append(
-            "Chrome can build a different certificate path. Its planned March 15, 2027 change covers P-256 CA keys in chains to the Chrome Root Store. Private roots trusted only locally are outside this change."
+            "The verified path uses local trust anchors. A browser may build a different path. Confirm the applicable CA policy before changing certificates."
         )
     if any(k[0] == "SSH" for k in by_service):
         notes.append(
@@ -306,6 +341,7 @@ def build_admin_report(results, pq_results, args, clients):
         notes.append("The run skipped certificate expiration, revocation and testssl.sh checks.")
     return dict(
         version=SCRIPT_VERSION,
+        readiness=getattr(args, "readiness", []),
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         endpoints=endpoint_rows(services, pq_results, results),
         tables=detail_tables(services, results, pq_results, args),

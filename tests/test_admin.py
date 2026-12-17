@@ -77,7 +77,7 @@ class Reports(unittest.TestCase):
         self.assertEqual((first["family_port"], second["family_port"]), ("IPv4:995", "IPv6:995"))
         self.assertEqual((first["possible"], second["possible"]), ("Yes", "Unproven"))
         self.assertEqual(
-            (first["action"], second["action"]), ("Check preferences", "Check TLS groups")
+            (first["action"], second["action"]), ("Check preferences", "Check X25519MLKEM768")
         )
         self.assertNotEqual(first["pq_policy_met"], second["pq_policy_met"])
         self.assertFalse(s["pq_policy_met"])
@@ -90,9 +90,10 @@ class Reports(unittest.TestCase):
         b = copy.deepcopy(self.r[0])
         a["default_probe"]["chain"][0]["curve"] = "P-384"
         a["default_probe"]["chain"][1]["curve"] = "P-384"
+        a["default_probe"]["signature"] = "ecdsa_secp384r1_sha384"
         b["address"] = "2001:db8::100"
         rep = assessment.build_admin_report(self.baseline[:1], [a, b], self.a, [])
-        self.assertEqual([r["status"] for r in rep["endpoints"]], ["OK", "ACTION"])
+        self.assertEqual([r["status"] for r in rep["endpoints"]], ["OK", "REVIEW"])
         self.baseline[0].local.revocation.status = "REVOKED"
         rep = assessment.build_admin_report(self.baseline[:1], [a, b], self.a, [])
         self.assertEqual([r["action"] for r in rep["endpoints"]], ["Replace certificate"] * 2)
@@ -207,6 +208,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(self.first(r)["identity"], "Failed")
 
     def test_escape_server_output(self):
+        self.a.tables = ["cert"]
         r = self.r[0]
         r["default_probe"]["chain"][0]["subject"] = "CN=evil<script>X</script>\x1b[0m"
         report = self.report(r)
@@ -267,7 +269,7 @@ class Reports(unittest.TestCase):
         self.a.tables = list(tables.TABLE_CATALOG)
         self.a.details = "all"
         rep = assessment.build_admin_report(self.baseline, self.r, self.a, [])
-        self.assertEqual(len(rep["tables"]), 14)
+        self.assertEqual(len(rep["tables"]), 17)
         for page in rep["tables"]:
             self.assertTrue(page["rows"])
             for row in page["rows"]:
@@ -276,7 +278,7 @@ class Reports(unittest.TestCase):
             f = Path(directory) / "test.html"
             html_report.write_admin_html(f, rep)
             src = f.read_text(encoding="utf-8")
-            self.assertEqual(src.count("<table "), 15)
+            self.assertEqual(src.count("<table "), 18)
             self.assertFalse(
                 set(re.findall('href="#([^"]+)"', src)) - set(re.findall('id="([^"]+)"', src))
             )

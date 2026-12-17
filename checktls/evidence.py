@@ -20,7 +20,7 @@ def report_short_error(text):
     low = text.lower()
     if "timeout" in low or "timed out" in low:
         return "timeout"
-    alert = re.search(r"alert number\s+(\d+)", low)
+    alert = re.search(r"alert(?: number)?\s+(\d+)", low)
     if alert:
         number = alert.group(1)
         return {
@@ -268,6 +268,12 @@ def probe_rows(record):
         yield labels.get(key, key), probe
     yield "Classical choice", record.get("classical_probe")
     yield "PQ signature", record.get("pq_auth_probe")
+    trial = record.get("p256_free_probe")
+    if trial and not trial.get("skipped"):
+        yield "PQ without P-256", trial
+    alternate = record.get("classical_free_probe")
+    if alternate and not alternate.get("skipped"):
+        yield "Classical without P-256", alternate
 
 
 def _cert_role(cert, verified=False):
@@ -370,20 +376,23 @@ def cert_evidence(r, note, fields):
     if ca_path or ca_sent:
         note(
             5,
-            "bad" if ca_path else "warn",
+            "warn" if ca_path else "info",
             "P256_CA" if ca_path else "P256_CA_SENT",
             "P-256 CA key in the verified path"
             if ca_path
             else "P-256 issuer certificate sent by server",
-            "Check the chain with your certificate authority. Plan a chain with no P-256 issuer keys.",
+            "Check the locally verified chain and your certificate authority requirements.",
         )
     if leaf:
+        from .p256free import p256_free_status
+
+        optional = p256_free_status(default)[0] == "Yes"
         note(
             6,
-            "bad",
+            "info" if optional else "warn",
             "P256_LEAF",
-            "Server uses a P-256 key",
-            "Plan a new server key, reissue the certificate, and check client compatibility.",
+            "Alternate server key uses P-256" if optional else "Server uses a P-256 key",
+            "Test alternate certificate selection before changing keys.",
         )
     incomplete = not verified or any(
         not c.get("public_key")
@@ -454,7 +463,7 @@ def _assess_identity(record, args, note, diagnostic):
                 2,
                 "unknown",
                 "DEFAULT",
-                "Default handshake failed",
+                "Automatic handshake failed",
                 "Check the service, port, and algorithms on both ends.",
             )
     elif probe.get("verified"):
@@ -487,7 +496,7 @@ def _inconclusive(probe):
     )
 
 
-def _assess_exchange(r, note):
+def _assess_exchange(r, note, required):
     """Separate confirmed exchanges from SSH offers and missing evidence."""
     tls = r["protocol"] == "TLS"
     d = r.get("default_probe") or {}
@@ -531,7 +540,7 @@ def _assess_exchange(r, note):
                 12,
                 "warn",
                 "DEFAULT_CLASSIC",
-                "PQ available, classical by default",
+                "PQ worked on request, automatic exchange was classical",
                 "Check group preferences on both ends. Aim for " + policy_group + ".",
             )
     elif any(pq_category(r["protocol"], name) in ("ML-KEM", "SNTRUP") for name in offer):
@@ -556,6 +565,15 @@ def _assess_exchange(r, note):
             + ("--pqc-openssl" if tls else "--pqc-ssh")
             + " to select a suitable client.",
         )
+    elif tls and "X25519MLKEM768" not in forced:
+        possible = ("Unknown", "unknown")
+        note(
+            8,
+            "unknown",
+            "CLIENT_GROUP",
+            "No X25519MLKEM768 trial recorded",
+            "Run --check-tools --services https on the scanner. Select an OpenSSL client that lists X25519MLKEM768.",
+        )
     elif not offer and (not forced or any(_inconclusive(p) for p in forced.values())):
         possible = ("Unknown", "unknown")
         note(
@@ -569,7 +587,7 @@ def _assess_exchange(r, note):
         possible = ("Unproven", "warn")
         note(
             14,
-            "warn",
+            "bad" if required else "warn",
             "NO_PQ",
             "No PQ exchange confirmed",
             (
@@ -633,10 +651,10 @@ def _assess_p256(r, note, fields, issues):
     done = d.get("complete")
     kex, key = r.get("p256_kex", "UNKNOWN"), r.get("p256_hostkey", "UNKNOWN")
     names = {
-        "DEFAULT": "by default",
+        "DEFAULT": "on the automatic connection",
         "CONFIRMED": "confirmed in a separate test",
         "OFFERED": "advertised only",
-        "NOT_PROVEN": "unproven",
+        "NOT_PROVEN": "not observed",
         "UNKNOWN": "unknown",
     }
     fields.append(["P-256 · Key exchange", names[kex]])
@@ -671,14 +689,26 @@ def _assess_p256(r, note, fields, issues):
                 "Deploy the new host key alongside the old one. Distribute its fingerprint before retiring the old key.",
             )
     if kex in ("DEFAULT", "CONFIRMED", "OFFERED"):
-        parts.append({"DEFAULT": "Default", "CONFIRMED": "Option", "OFFERED": "Offered"}[kex])
+        parts.append({"DEFAULT": "Automatic", "CONFIRMED": "Option", "OFFERED": "Offered"}[kex])
         note(
             6 if kex == "DEFAULT" else 18,
-            "bad" if kex == "DEFAULT" else "warn",
+            "warn" if kex == "DEFAULT" else "info",
             "P256_KEX",
             "Standalone P-256 key exchange " + names[kex],
             ("TLS groups" if tls else "KexAlgorithms")
-            + " need review. Test client compatibility before retiring standalone P-256.",
+            + (
+                " need a preference review."
+                if kex == "DEFAULT"
+                else " allow a compatibility option. No change required solely for this result."
+            ),
+        )
+    if (d.get("group") or "").lower() in ("secp256r1mlkem768", "mlkem768nistp256-sha256"):
+        note(
+            16,
+            "warn",
+            "P256_HYBRID",
+            "Hybrid exchange includes P-256",
+            "Check whether a hybrid using X25519 and ML-KEM is available on both ends.",
         )
     if r.get("p256_hybrid"):
         fields.append(
@@ -695,7 +725,7 @@ def _assess_p256(r, note, fields, issues):
             )
             else "warn"
         )
-        if parts == ["Hybrid"]:
+        if parts == ["Hybrid"] or parts in (["Option"], ["Offered"]):
             severity = "info"
         p256 = ("+".join(parts), severity)
     elif kex == "UNKNOWN" or incomplete:
@@ -729,20 +759,20 @@ def assess_address(r, args, issues):
         add_issue(issues, *fields, address=ip)
 
     identity = _assess_identity(r, args, note, diag)
-    possible, standard = _assess_exchange(r, note)
+    possible, standard = _assess_exchange(r, note, args.pqc == "require")
     fields = [
-        ["Identity on default connection", identity[0]],
+        ["Identity on automatic connection", identity[0]],
         [
-            "Default",
+            "Automatic connection",
             (d.get("protocol") or r["protocol"]) + " · " + (group or "unknown algorithm")
             if done
             else "Connection failed",
         ],
         ["Server signature", sig or "unknown"],
         ["Confirmed PQ", ", ".join(good) or possible[0]],
-        ["PQ with verified identity", ", ".join(r.get("verified_groups", [])) or "unproven"],
-        ["PQ policy", "met" if r["passed"] else "unproven"],
-        ["Classical connection", "possible" if r.get("fallback") == "YES" else "unproven"],
+        ["PQ with verified identity", ", ".join(r.get("verified_groups", [])) or "not confirmed"],
+        ["PQ policy", "met" if r["passed"] else "not confirmed"],
+        ["Classical connection", "possible" if r.get("fallback") == "YES" else "not confirmed"],
     ]
     if not tls and d.get("fingerprint"):
         fields.append(["SSH fingerprint", d["fingerprint"]])
@@ -766,6 +796,37 @@ def assess_address(r, args, issues):
         )
     _probe_diagnostics(diag, r.get("forced_probes") or {}, fields)
     p256 = _assess_p256(r, note, fields, issues)
+    restricted = r.get("p256_free_probe")
+    if tls and restricted:
+        from .p256free import p256_free_status
+
+        answer, reason = p256_free_status(restricted)
+        if (
+            answer != "Yes"
+            and not any(p256_free_status(probe)[0] == "Yes" for _, probe in probe_rows(r))
+            and not any(
+                i["address"] == ip
+                and i["code"]
+                in (
+                    "NO_PQ",
+                    "CLIENT_GROUP",
+                    "CLIENT",
+                    "TIMEOUT",
+                    "INCONCLUSIVE",
+                    "P256_LEAF",
+                    "P256_CA",
+                    "CHAIN_LIMIT",
+                )
+                for i in issues
+            )
+        ):
+            note(
+                20,
+                "unknown" if answer in ("Unknown", "Not tested") else "warn",
+                "FREE_TRIAL",
+                "Restricted PQ trial · " + reason,
+                "Check the local test options and trust path, then review certificate selection on this listener.",
+            )
     return dict(
         address=ip,
         fields=fields,

@@ -54,6 +54,7 @@ def example_report(args):
             verified=verified,
             group=default,
             signature=signature,
+            cipher="TLS_AES_256_GCM_SHA384" if proto == "TLS" else "",
             chain=chain,
             verified_path=path,
             protocol="TLSv1.3" if proto == "TLS" else "SSH",

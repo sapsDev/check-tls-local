@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .p256free import allowed_groups, allowed_signatures, p256_free_status
 from .runtime import first_match, plain_text, resolve_addresses, run_command
 from .trust import inspect_tls_certificates, inspect_verified_path
 
@@ -135,11 +136,8 @@ def pq_tls_probe(host, address, port, args, groups=None, sigs=None, tls12=False)
         and bool(cipher and cipher not in ("0000", "(NONE)"))
     )
     chain = inspect_tls_certificates(out, args) if complete else []
-    verified_path = (
-        inspect_verified_path(out, args, host)
-        if complete and groups is None and sigs is None
-        else {}
-    )
+    # A changed offer can select a different certificate. Verify this exact path.
+    verified_path = inspect_verified_path(out, args, host) if complete else {}
     diagnostic = ""
     if not complete or not verified:
         diagnostic = (
@@ -347,6 +345,7 @@ class _ClientAlgorithms:
     signatures: list[str]
     classical: list[str]
     host_keys: set[str]
+    tls_signatures: set[str]
 
 
 def _client_algorithms(protocol, capabilities):
@@ -373,8 +372,55 @@ def _client_algorithms(protocol, capabilities):
             if g in groups
         ]
     return _ClientAlgorithms(
-        groups, candidates, signatures, classical, capabilities.get("ssh_keys", set())
+        groups,
+        candidates,
+        signatures,
+        classical,
+        capabilities.get("ssh_keys", set()),
+        capabilities.get("tls_sigs", set()),
     )
+
+
+def _skipped(reason):
+    return dict(skipped=True, complete=False, verified=False, diagnostic=reason)
+
+
+def _p256_free_probe(host, address, port, args, algorithms, *, classical=False):
+    """Make one constrained handshake. Never mix classical and PQ group offers."""
+    groups = allowed_groups(algorithms.groups, classical=classical)
+    signatures = allowed_signatures(algorithms.tls_signatures)
+    if not groups:
+        kind = "classical" if classical else "PQ"
+        return _skipped(f"Local TLS client lists no supported {kind} group without P-256")
+    if not signatures:
+        return _skipped("Local TLS client lists no recognized signature scheme without P-256")
+    result = pq_tls_probe(host, address, port, args, groups, signatures)
+    return dict(result, requested_groups=groups, requested_signatures=signatures)
+
+
+def _without_p256(host, address, port, args, algorithms, attempts):
+    """Only try a classical alternative if no verified P-256-free path is known."""
+    automatic = attempts[0]
+    if pq_is_transport_error(automatic):
+        reason = "Initial connection or local client failed"
+        return _skipped(reason), _skipped(reason)
+    tls13_seen = any(p.get("protocol") == "TLSv1.3" and p["complete"] for p in attempts)
+    reason = "TLS 1.3 rejected (alert 70)"
+
+    def rejected(p):
+        return re.search(r"\balert(?: number)?\s+70\b", p.get("diagnostic") or "", re.I)
+
+    if not tls13_seen and any(rejected(p) for p in attempts):
+        return _skipped(reason), _skipped(reason)
+    pq = _p256_free_probe(host, address, port, args, algorithms)
+    if any(p256_free_status(p)[0] == "Yes" for p in [*attempts, pq]):
+        return pq, _skipped("A verified connection without P-256 already succeeded")
+    if not tls13_seen and rejected(pq):
+        return pq, _skipped(reason)
+    if not automatic["complete"] or (not pq.get("skipped") and pq_is_transport_error(pq)):
+        return pq, _skipped("Previous connection failed")
+    classical = _p256_free_probe(host, address, port, args, algorithms, classical=True)
+    return pq, classical
 
 
 def pq_scan_endpoint(protocol, host, port, args, capabilities):
@@ -390,6 +436,7 @@ def pq_scan_endpoint(protocol, host, port, args, capabilities):
     if args.one_address:
         addresses = addresses[:1]
     if not addresses:
+        constrained = protocol == "TLS" and getattr(args, "test_without_p256", False)
         return [
             dict(
                 protocol=protocol,
@@ -411,6 +458,8 @@ def pq_scan_endpoint(protocol, host, port, args, capabilities):
                 successful_groups=[],
                 forced_probes={},
                 diagnostic=dns_error,
+                p256_free_probe=_skipped("No resolved address") if constrained else None,
+                classical_free_probe=_skipped("No resolved address") if constrained else None,
                 passed=False,
             )
         ]
@@ -520,6 +569,20 @@ def _probe_address(protocol, host, port, address, args, algorithms):
         )
         pq_auth = probe([selected], auth_choices)
         remember(pq_auth, selected)
+    observations = [
+        p for p in (default, *forced.values(), *p256.values(), fallback_probe, pq_auth) if p
+    ]
+    restricted = classical_free = None
+    if tls and getattr(args, "test_without_p256", False):
+        restricted, classical_free = _without_p256(
+            host, address, port, args, algorithms, observations
+        )
+        if is_classical(classical_free):
+            fallback = "YES"
+        if restricted.get("complete") and restricted["group"].lower() in {
+            g.lower() for g in restricted["requested_groups"]
+        }:
+            remember(restricted)
     authentication = "UNKNOWN"
     if (
         pq_auth
@@ -547,9 +610,6 @@ def _probe_address(protocol, host, port, address, args, algorithms):
         elif re.search(r"(?i)rsa|ecdsa|ed25519|ed448|dsa", default["signature"]):
             authentication = "CLASSICAL_OBSERVED"
 
-    observations = [
-        p for p in (default, *forced.values(), *p256.values(), fallback_probe, pq_auth) if p
-    ]
     kex_trials = [p for k, p in p256.items() if k != "ssh_hostkey"]
     tested = bool(kex_trials) and all(
         not pq_is_transport_error(p)
@@ -604,6 +664,8 @@ def _probe_address(protocol, host, port, address, args, algorithms):
         forced_probes=forced,
         classical_probe=fallback_probe,
         pq_auth_probe=pq_auth,
+        p256_free_probe=restricted,
+        classical_free_probe=classical_free,
         p256_probes=p256,
         p256_kex=kex_status,
         p256_hostkey=key_status,
@@ -624,10 +686,12 @@ def _probe_address(protocol, host, port, address, args, algorithms):
 def read_clients(args, tls, ssh):
     """Collect local capabilities without assuming any particular software version."""
     caps, labels = {}, []
+    args.client_versions = {}
 
     def inspect(name, path, flag, queries):
         rc, output, error = pq_command([path, flag], args.pqc_timeout)
         version = output.strip().splitlines()
+        args.client_versions[name] = version[0] if rc == 0 and version else ""
         if rc == 0 and version:
             description = version[0]
         else:

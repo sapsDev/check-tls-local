@@ -1,19 +1,42 @@
 # Setup and troubleshooting
 
-The core application uses the Python standard library. Use a maintained Python release where available. Python 3.9 remains supported for older installations.
+Use a maintained Python release where available. The core application supports Python 3.9 and newer without extra packages.
+
+## Check the scanning machine
+
+Run from the repository directory. Use the same Python interpreter, account and environment as the scheduled scan. The first command checks both protocols. The next two limit the check to one.
+
+```sh
+python3 check_tls_local.py --check-tools
+python3 check_tls_local.py --check-tools --services https --test-without-p256
+python3 check_tls_local.py --check-tools --services ssh --pqc-known-hosts "$HOME/.ssh/known_hosts"
+```
+
+The scanner resolves the executable paths, checks versions and queries supported algorithms before contacting any target. `--check-tools` stops there. Live scans include these results in the report. Add `--progress` to see the checks before the first connection.
+
+| Local result | What it establishes |
+|---|---|
+| **INFO** | Selected path and version, or which trust file check ran |
+| **READY** | The requested local capability was found |
+| **LIMITED** | A capability is missing, a list query failed or a trust file was omitted |
+| **UNAVAILABLE** | The selected client failed its version check |
+
+**TLS PQ exchange** requires `X25519MLKEM768` in the output of `openssl list -tls1_3 -tls-groups`. Use an up-to-date OpenSSL 3.5 or newer with that group enabled. The scanner reports other recognized groups even if this one is missing. **SSH PQ exchange** needs a qualifying exchange in `ssh -Q kex`, such as `mlkem768x25519-sha256`. A supported algorithm can still be disabled by local configuration. Local checks cannot confirm server behavior or patch status.
+
+`--check-tools` returns 0 when the selected clients and required exchanges are available and 1 when any of those checks fail. Add `--require-ready` to stop with exit 2 on such a gap, before DNS, target connections or managed testssl.sh downloads. A normal scan without this guard continues where possible. With `--pqc off` only the baseline tool version is checked and the guard is unavailable.
+
+Optional checks cover standalone P-256, PQ signatures (ML-DSA), SSH host key algorithms, SSH trust file selection and the independent TLS path verification API. With `--test-without-p256` the scanner also checks for usable PQ groups and signatures excluding P-256. A **LIMITED** result on these rows alone allows the scan to continue. An explicitly named unreadable trust file is a setup error.
 
 ## Choose the clients
 
-| System | First local check | What to check if an algorithm is missing |
-|---|---|---|
-| macOS | `python3 check_tls_local.py --check-tools` | The scanner prefers Homebrew OpenSSL under `/opt/homebrew` or `/usr/local`. SSH follows your search path. |
-| Linux | `python3 check_tls_local.py --check-tools` | Check the OpenSSL and OpenSSH versions supplied by your distribution. |
-| Windows PowerShell | `py -3 check_tls_local.py --check-tools` | Use a native OpenSSL executable and the OpenSSH client. Quote paths and comma-separated service lists. |
-| Solaris 11.4 | `python3 check_tls_local.py --check-tools` | Use a Python build with the SSL module. Point the scanner at compatible OpenSSL and OpenSSH binaries when the system clients lack algorithms. |
+| System | Selection |
+|---|---|
+| macOS | The scanner prefers Homebrew `openssl@3` under `/opt/homebrew` or `/usr/local`. SSH follows your search path. |
+| Linux | Check your distribution's OpenSSL and OpenSSH executables. |
+| Windows PowerShell | Use `py -3`, native OpenSSL and the OpenSSH client. Quote paths and comma-separated service lists. |
+| Solaris 11.4 | Use a Python build with the SSL module. Select compatible executables explicitly if needed. |
 
-For the TLS hybrid group `X25519MLKEM768`, use OpenSSL 3.5 or newer with the relevant groups enabled. For SSH, check the actual list from `ssh -Q kex`. A suitable exchange is `mlkem768x25519-sha256`. Local client support alone says nothing about a server. The tools check returns 1 if either client has no recognized exchange for the selected policy.
-
-Override paths for a single invocation. This leaves your shell, SSH configuration and system defaults unchanged.
+`--pqc-openssl` and `--pqc-ssh` select executables for one invocation. Your normal shell commands and SSH configuration remain unchanged.
 
 ```sh
 python3 check_tls_local.py --check-tools --pqc-openssl /opt/homebrew/opt/openssl@3/bin/openssl --pqc-ssh /opt/homebrew/opt/openssh/bin/ssh
@@ -22,10 +45,25 @@ python3 check_tls_local.py --check-tools --pqc-openssl /opt/homebrew/opt/openssl
 On Windows, adapt the executable path to the installed location.
 
 ```powershell
-py -3 check_tls_local.py --services "https,pop3s,ssh" --pqc-only --pqc-openssl "C:\Program Files\OpenSSL-Win64\bin\openssl.exe" --pqc-known-hosts "$HOME\.ssh\known_hosts" server.example.org
+py -3 check_tls_local.py --check-tools --services "https,ssh" --pqc-openssl "C:\Program Files\OpenSSL-Win64\bin\openssl.exe"
 ```
 
-Use `--services` for explicit service lists. Older commands using `--port`, `--ssh`, `--ssh-host`, `--ssh-port`, `--ssh-only` or HTTP detection options should keep using those flags separately.
+**Python TLS** identifies the library linked into Python for the baseline handshake. **OpenSSL CLI** identifies the program used for certificate inspection and per-address TLS handshakes. Their versions and trust stores can differ. Selecting a different executable leaves Python's TLS library unchanged.
+
+## Verify identity and check for P-256
+
+For TLS, OpenSSL verifies the name and certificate on each connection. An additional local check builds a path from the server certificate to a trusted root. To enable it, install `cryptography` 42 or newer in the same Python environment. For example, use an active virtual environment and run `python3 -m pip install "cryptography>=42"`. Repeat the local check and look for **TLS trust path · READY**. This confirms the API is present. Verification still needs suitable roots.
+
+Use `--pqc-ca-file roots.pem` to supply trusted roots for per-address TLS and path checks. Without it the independent path check uses Python's loaded roots. The baseline always uses Python's default trust store. A browser may build a different path. The `cert` table distinguishes certificates sent by the server from those in the locally verified path.
+
+`--test-without-p256` adds up to two TLS 1.3 handshakes per address where supported.
+
+1. Request PQ groups and signature schemes excluding P-256. This also excludes hybrids containing P-256, such as `SecP256r1MLKEM768`.
+2. If no attempt has established a verified connection without P-256, try a classical exchange excluding P-256. The extra attempt may be skipped after network errors or TLS 1.3 rejection.
+
+The scanner checks the negotiated group, signature, server key and independently verified path, including its trust anchor. Restricting the requested algorithms alone cannot exclude P-256 issuer keys. See `--tables routes,layers,p256,cert` for the evidence. A classical fallback can never prove PQ support. A failure on a restricted request leaves other client configurations untested.
+
+For SSH, pass a previously verified `--pqc-known-hosts FILE`. The scanner uses an isolated SSH configuration and sends no passwords or private keys. Without the file, identity remains unverified. Verify a changed fingerprint independently before editing the file. SSH key exchange and host key evidence appear in `--tables ssh-groups,p256,ssh`. The TLS path test does not apply to SSH.
 
 ## Network access
 
@@ -43,11 +81,10 @@ For controlled grading, select a trusted local copy with `--testssl /path/to/tes
 
 ## When results differ
 
-- **Several addresses.** Algorithm probes run per address. The baseline covers a hostname and port, so its grade and certificate lifetime may appear on several rows. With `--pqc off`, listed addresses come only from name resolution. With `--one-address`, the algorithm probe uses the first address returned by the local resolver.
-- **SSH identity unknown.** The test uses an isolated configuration and sends no passwords or private keys. Pass a trusted `known_hosts` file. Without it the tool cannot authenticate the host. Verify a changed fingerprint out of band before editing your trust file.
-- **TLS identity differs between tests.** Python and the OpenSSL command can have different trust stores. `--pqc-ca-file` affects the extra TLS checks. The Python baseline uses its own default trust store. To enable a second local path check, install `cryptography>=42` in the Python environment that launches the scanner. Without it, the extra path check can remain unknown.
-- **P-256 finding.** This elliptic curve can appear in key exchange, a server signing key, or a certificate authority (CA) key. Use `--tables p256,cert` to locate it before changing keys. A hybrid group combining P-256 with ML-KEM is recorded separately. A P-384 replacement is still classical. Chrome’s announced March 15, 2027 policy concerns P-256 CA keys in paths to the Chrome Root Store. Locally trusted private roots are outside that change. A locally built chain may differ from the browser’s.
-- **Weak or missing evidence.** View `--tables probes,findings` and the local clients before changing a server. A timeout, a missing client or a failed check cannot establish lack of server support.
+- **Several addresses.** Algorithm probes run per address. The baseline covers a hostname and port, so a grade or certificate lifetime can appear on several rows. With `--pqc off`, addresses come only from name resolution.
+- **Missing network details.** A failed DNS lookup skips TCP and subsequent checks. Ping is advisory and may be unavailable. The CNAME lookup needs `dig`.
+- **An alert despite a successful exchange.** Open `--tables alerts,probes` to find the affected attempt. For alert 40, compare the requested group and signature with the working connection. For alert 70, check the TLS versions enabled for this hostname and port at the proxy or service that terminates TLS.
+- **Missing or inconclusive evidence.** Check `--tables findings` and local capabilities before changing the server. A timeout or an untested algorithm leaves support unknown.
 
 Reports can contain sensitive hostnames and diagnostics. Save them in a private directory. On Unix the scanner writes new report files with owner-only access. On Windows use a directory with restrictive access permissions.
 
@@ -56,4 +93,3 @@ Reports can contain sensitive hostnames and diagnostics. Save them in a private 
 - [OpenSSL group selection](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/)
 - [OpenSSH post-quantum key exchange](https://www.openssh.org/pq.html)
 - [Certificate path verification in cryptography](https://cryptography.io/en/latest/x509/verification/)
-- [Chrome certificate-chain policy](https://blog.google/security/keeping-https-connections-safe-in-chrome/)

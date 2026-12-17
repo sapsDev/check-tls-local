@@ -59,7 +59,12 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument(
         "--check-tools",
         action="store_true",
-        help="Show local tools and supported algorithms offline",
+        help="Check both local clients offline. Use --services https or --services ssh to check only one protocol.",
+    )
+    group.add_argument(
+        "--require-ready",
+        action="store_true",
+        help="Stop before network access with exit code 2 if selected clients lack TLS X25519MLKEM768 or an SSH exchange matching the policy.",
     )
     group.add_argument(
         "--list-tables", action="store_true", help="List table names and descriptions offline"
@@ -105,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     group = parser.add_argument_group("Post-quantum key exchange and identity")
+    group.add_argument(
+        "--test-without-p256",
+        action="store_true",
+        help="Try TLS 1.3 without P-256 groups or signatures. Request PQ first, then a classical exchange if needed. Inspect each verified path.",
+    )
     group.add_argument(
         "--pqc-only",
         action="store_true",
@@ -182,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument(
         "--from-json",
         metavar="FILE",
-        help=f"Review 2.6.x, 2.7.0, 2.8.0 or {SCRIPT_VERSION} reports offline",
+        help=f"Review 2.6.x, 2.7.0, 2.8.x or {SCRIPT_VERSION} reports offline",
     )
     group.add_argument(
         "--html", metavar="FILE", help="Save a local HTML report with no external resources"
@@ -356,7 +366,6 @@ def parse_services(args, parser):
         "prepare_testssl",
         "demo",
         "list_tables",
-        "check_tools",
         "from_json",
     )
     option = getattr(args, "endpoint_option", None) or next(

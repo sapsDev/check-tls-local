@@ -12,16 +12,23 @@ def _version(report):
 
 # Plain text and HTML share the same legend, including counts by endpoint.
 _STATUS_HELP = {
-    "ACTION": "Investigate a confirmed finding.",
+    "ACTION": "Fix a failed requirement or urgent finding. See actions.",
     "UNKNOWN": "Resolve missing or inconclusive checks.",
-    "PLAN": "Schedule a review or change.",
+    "REVIEW": "Check renewal, configuration or migration options. No immediate change implied.",
     "OK": "No action needed for these checks.",
 }
 
 
 def _status_counts(report):
     for status, meaning in _STATUS_HELP.items():
-        yield status, meaning, sum(row["status"] == status for row in report["endpoints"])
+        yield (
+            status,
+            meaning,
+            sum(
+                (row["status"] == status or status == "REVIEW" and row["status"] == "PLAN")
+                for row in report["endpoints"]
+            ),
+        )
 
 
 def _report_size(report):
@@ -51,51 +58,40 @@ def _legend(report):
         )
     if any(s["details"] for s in services):
         yield (
-            "Negotiated key exchange",
-            (
-                "Algorithm agreed by the test client and server without forcing a group. "
-                "Protocol and server identity describe that same connection."
-            ),
+            "PQ exchange",
+            "Post-quantum key exchange protects session secrets. Server signatures and certificate keys are separate.",
         )
         yield (
-            "PQ result",
-            (
-                "Post-quantum exchange. Automatic = used on that connection. Test only = worked separately. "
-                "None worked = every tested group failed."
-            ),
+            "Works",
+            "Yes = verified server identity and the requested result on at least one connection. Failed = tested attempts failed. Unknown = insufficient evidence.",
         )
         yield (
-            "PQ tests passed",
-            (
-                "Successful single-group tests / attempts. The automatic connection is excluded. "
-                "A dash means no separate attempt."
-            ),
+            "Auto",
+            "Result with this scanner’s normal algorithm list. Protocol, exchange and identity refer to this connection. Other clients may differ.",
         )
-        if any(r["pq_result"] in ("Failed (40)", "Failed (70)") for r in rows):
+        if any(s["protocol"] == "TLS" and s["details"] for s in services):
             yield (
-                "PQ failures",
-                "40 = handshake failed. 70 = TLS version rejected. Both describe the tested connections only.",
+                "Without P-256",
+                "TLS exchange, server key and locally verified certificate path. An optional offer alone does not affect this result. See routes for both goals on one connection.",
             )
-        cases = {
-            "Inconclusive": "Incomplete evidence, for example a timeout.",
-            "Not tested": "No PQ group test ran. Check the client and connectivity.",
-            "Offer only": "SSH advertised a PQ group without a successful exchange.",
-            "No PQ offer": "The recorded SSH offer listed no recognized PQ group.",
-        }
-        for result, explanation in cases.items():
-            if any(r["pq_result"] == result for r in rows):
-                yield result, explanation
+        if any(r.get("pq_works") == "Unverified" for r in rows):
+            yield (
+                "Unverified",
+                "PQ exchange succeeded, but the server’s identity was not verified on that connection.",
+            )
+        if any(r.get("pq_result") in ("Failed (40)", "Failed (70)") for r in rows):
+            yield (
+                "TLS alerts",
+                "40 = handshake failed, cause unspecified. 70 = protocol version rejected. See alerts for the affected test.",
+            )
+    if report.get("saved") and report["version"] != SCRIPT_VERSION:
         yield (
-            "P-256 exchange",
-            "Standalone P-256. TLS versions show successful separate tests. Automatic = used without forcing it. See p256 for hybrids.",
-        )
-        yield (
-            "P-256 keys",
-            "Where P-256 signing keys appeared. CA = certificate authority. CA sent = sent by the server, outside the locally verified path.",
+            "Saved scan",
+            "Original priorities and exit code retained. REVIEW includes former PLAN. New checks need a fresh scan.",
         )
     if any(s["baseline"] for s in services):
         yield (
-            "Certificate lifetime",
+            "Expires in",
             "Days remaining at scan time for the hostname and port. See validity for dates and renewal warnings.",
         )
 
@@ -126,6 +122,13 @@ def _pq_summary(report):
     parts.append(f"PQ policy met on {passed}/{len(checks)} endpoints")
     if passed:
         parts.append(f"Server verified on {verified}/{passed} qualifying endpoints")
+    tls = [e for e in checks if e["protocol"] == "TLS"]
+    if tls:
+        both = sum(e["combined_works"] == "Yes" for e in tls)
+        both_auto = sum(e["combined_auto"] == "Yes" for e in tls)
+        parts.append(
+            f"Verified PQ without P-256 on {both}/{len(tls)} TLS endpoints ({both_auto} automatic)"
+        )
     return " · ".join(parts)
 
 

@@ -18,7 +18,7 @@ from .runtime import plain_text, save_private_report
 from .tables import detail_tables
 from .terminal import print_security_report
 
-REPLAY_VERSIONS = ("2.6.0", "2.6.1", "2.7.0", "2.8.0", SCRIPT_VERSION)
+REPLAY_VERSIONS = ("2.6.0", "2.6.1", "2.7.0", "2.8.0", "2.8.1", SCRIPT_VERSION)
 
 
 def show_saved_report(args, parser):
@@ -42,6 +42,8 @@ def show_saved_report(args, parser):
     try:
         data = json.loads(Path(args.from_json).expanduser().read_text(encoding="utf-8-sig"))
         report = data["admin"]
+        report["saved"] = True
+        report.setdefault("readiness", [])
         if report["version"] not in REPLAY_VERSIONS or report["exit_code"] not in (0, 1):
             raise ValueError("invalid version or exit code")
         args.pqc_policy = data["pqc"]["policy"]
@@ -159,6 +161,8 @@ def finish_reports(results, pq_results, args, clients, capabilities, testssl_eng
                 "testssl_update_policy": args.testssl_update,
                 "mode": args.tls_scan,
                 "ping_enabled": not args.no_ping if results else None,
+                "test_without_p256": args.test_without_p256,
+                "require_ready": args.require_ready,
                 "min_grade": args.min_grade,
                 "fail_severity": args.fail_severity,
                 "fail_on_scan_warning": args.fail_on_scan_warning,

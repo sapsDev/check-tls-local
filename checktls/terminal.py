@@ -133,6 +133,23 @@ class _Terminal:
             any(s["baseline"] for s in report["services"]),
         )
         for columns in layout:
+            labels = {"pq_works": ("PQ exchange", 2), "free_works": ("Without P-256", 2)}
+            keys = [k for k, _, _ in columns]
+            if "negotiated_protocol" in keys and "auto_exchange" in keys:
+                labels["negotiated_protocol"] = (
+                    "Automatic connection",
+                    3 if "identity" in keys else 2,
+                )
+            if any(k in labels for k in keys):
+                line = ""
+                offset = 0
+                for i, (key, _, width) in enumerate(columns):
+                    if key in labels:
+                        title, count = labels[key]
+                        size = sum(c[2] for c in columns[i : i + count]) + gap * (count - 1)
+                        line = line.ljust(offset) + title.center(size)
+                    offset += width + gap
+                print(self.color(line.rstrip(), "heading"))
             self.row(
                 [title for _, title, _ in columns],
                 [size for _, _, size in columns],
@@ -172,9 +189,10 @@ class _Terminal:
         for values in rows:
             if table["id"] == "actions":
                 values = list(values)
-                name = values[1][2:]
-                values[1] = (name, STATUS_TONE.get(name, "info"))
+                name = values[4][2:]
+                values[4] = (name, STATUS_TONE.get(name, "info"))
             elif table["id"] in (
+                "routes",
                 "baseline",
                 "groups",
                 "ssh-groups",
@@ -197,7 +215,9 @@ class _Terminal:
             and 4 <= index <= 8
             and value in ("Extra test", "Passed", "Auto", "Yes", "Verified path")
         ):
-            return (value, "warn" if index < 7 else "bad")
+            return (value, "info" if value in ("Passed", "Extra test") else "warn")
+        if table == "routes" and value in ("Yes", "No", "Failed"):
+            return (value, "good" if value == "Yes" else "warn")
         if value in ("Reply", "Passed", "Auto", "Automatic", "Verified", "Connected", "Valid"):
             return (value, "good")
         if value in (
@@ -233,7 +253,7 @@ def _overview_value(row, key):
     if not key:
         return ""
     if key == "status":
-        return row[key], STATUS_TONE[row[key]]
+        return ("REVIEW" if row[key] == "PLAN" else row[key]), STATUS_TONE[row[key]]
     if key + "_tone" in row:
         return row[key], row[key + "_tone"]
     return row[key]
@@ -252,7 +272,15 @@ def _overview_layout(rows, width, pq, baseline):
         )
 
     def field(key, heading, limit=45):
-        return key, heading, max(len(heading), min(limit, content_width(key)))
+        return (
+            key,
+            heading,
+            max(
+                6 if heading in ("Auto", "Works") else 0,
+                len(heading),
+                min(limit, content_width(key)),
+            ),
+        )
 
     def span(columns, gap=2):
         return sum(w + gap for _, _, w in columns) - gap
@@ -272,13 +300,11 @@ def _overview_layout(rows, width, pq, baseline):
                 field("negotiated_protocol", "Protocol"),
                 field("auto_exchange", "Negotiated key exchange"),
             ],
-            [
-                field("identity", "Server identity"),
-                field("pq_result", "PQ result"),
-                field("pq_trials", "PQ tests passed"),
-            ],
-            [field("p256_exchange", "P-256 exchange"), field("p256_keys", "P-256 keys")],
+            [field("identity", "Server identity")],
+            [field("pq_works", "Works"), field("pq_auto", "Auto")],
         ]
+        if any(row["protocol"] == "TLS" for row in rows):
+            groups.append([field("free_works", "Works"), field("free_auto", "Auto")])
     if baseline:
         cert = [field("life", "Expires in")]
         if any(row["grade"] not in ("–", "-") for row in rows):
@@ -300,20 +326,17 @@ def _overview_layout(rows, width, pq, baseline):
         longest_word = max(map(len, title.split()))
         if key == "auto_exchange":
             longest_word = len("key exchange")
-        elif key == "pq_trials":
-            longest_word = len("PQ tests")
+        elif title in ("Works", "Auto"):
+            longest_word = 6
         compact.append((key, title, min(size, max(longest_word, content_width(key)))))
     for gap in (2, 1):
         extra = width - span(compact, gap)
         if extra >= 0:
             # Give spare space to multi-line headings, starting with the most ambiguous.
             for key in (
-                "pq_trials",
                 "auto_exchange",
                 "identity",
                 "tls_baseline",
-                "p256_exchange",
-                "p256_keys",
                 "life",
                 "grade",
             ):
@@ -369,6 +392,24 @@ def print_security_report(report, results, pq_results, args):
         terminal.line("SAMPLE DATA · No servers contacted", "warn")
     terminal.line(f"SERVICE CHECK {_version(report)} · {report['generated_at']}", "heading")
     terminal.line(f"{_report_size(report)} · {report['policy']}")
+    if report.get("readiness") and (report.get("saved") or not args.progress):
+        terminal.title("ORIGINAL SCANNER" if report.get("saved") else "LOCAL CLIENT CHECKS")
+        for item in report["readiness"]:
+            tone = {"READY": "good", "INFO": "info", "LIMITED": "warn", "UNAVAILABLE": "bad"}[
+                item["status"]
+            ]
+            terminal.row(
+                [
+                    (item["status"], tone),
+                    item["name"],
+                    " ".join(filter(None, [item["detail"], item["action"]])),
+                ],
+                [13, 18, terminal.width - 35],
+            )
+    elif report.get("saved") and not report.get("readiness"):
+        terminal.title("ORIGINAL SCANNER · No readiness check recorded")
+        for line in report.get("clients", []):
+            terminal.line(line)
     terminal.title("LEGEND · ENDPOINT COUNTS")
     for status, meaning, count in _status_counts(report):
         digits = len(str(len(report["endpoints"])))
@@ -400,9 +441,11 @@ def print_security_report(report, results, pq_results, args):
         terminal.detail(table)
     notes = list(_scope(report))
     full = args.details == "all" and not args.tables
-    clients = [
-        line for line in report["clients"] if full or not line.startswith(("TLS ·", "SSH ·"))
-    ]
+    clients = (
+        [line for line in report["clients"] if full or not line.startswith(("TLS ·", "SSH ·"))]
+        if not report.get("readiness") and not report.get("saved")
+        else []
+    )
     if clients or notes:
         terminal.title("SCOPE")
         for line in clients + notes:

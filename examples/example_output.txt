@@ -1,38 +1,85 @@
 SAMPLE DATA · No servers contacted
-SERVICE CHECK 2.8.1 · 2026-12-17T03:57:14+00:00
+SERVICE CHECK 2.9.0 · 2026-12-17T05:55:17+00:00
 5 services · 5 endpoints · PQ policy per tested address · ML-KEM · required · simulated exit code
 
 LEGEND · ENDPOINT COUNTS
-X ACTION   1  Investigate a confirmed finding.
+X ACTION   1  Fix a failed requirement or urgent finding. See actions.
 ? UNKNOWN  1  Resolve missing or inconclusive checks.
-! PLAN     2  Schedule a review or change.
+! REVIEW   2  Check renewal, configuration or migration options. No immediate change implied.
 + OK       1  No action needed for these checks.
 TLS baseline · Network, certificate, expiry threshold and optional grading per hostname and port. Status also covers PQ and P-256 when tested.
-Negotiated key exchange · Algorithm agreed by the test client and server without forcing a group. Protocol and server identity describe that same connection.
-PQ result · Post-quantum exchange. Automatic = used on that connection. Test only = worked separately. None worked = every tested group failed.
-PQ tests passed · Successful single-group tests / attempts. The automatic connection is excluded. A dash means no separate attempt.
-PQ failures · 40 = handshake failed. 70 = TLS version rejected. Both describe the tested connections only.
-Not tested · No PQ group test ran. Check the client and connectivity.
-P-256 exchange · Standalone P-256. TLS versions show successful separate tests. Automatic = used without forcing it. See p256 for hybrids.
-P-256 keys · Where P-256 signing keys appeared. CA = certificate authority. CA sent = sent by the server, outside the locally verified path.
-Certificate lifetime · Days remaining at scan time for the hostname and port. See validity for dates and renewal warnings.
+PQ exchange · Post-quantum key exchange protects session secrets. Server signatures and certificate keys are separate.
+Works · Yes = verified server identity and the requested result on at least one connection. Failed = tested attempts failed. Unknown = insufficient evidence.
+Auto · Result with this scanner’s normal algorithm list. Protocol, exchange and identity refer to this connection. Other clients may differ.
+Without P-256 · TLS exchange, server key and locally verified certificate path. An optional offer alone does not affect this result. See routes for both goals on one connection.
+TLS alerts · 40 = handshake failed, cause unspecified. 70 = protocol version rejected. See alerts for the affected test.
+Expires in · Days remaining at scan time for the hostname and port. See validity for dates and renewal warnings.
 
 1 OVERVIEW
-No.  Host             Service  IP address    Family:Port  Status     TLS baseline  Protocol  Negotiated key exchange  Server identity  PQ result      PQ tests passed  P-256 exchange  P-256 keys   TLS grade  Expires in  Next step
+                                                                                                  Automatic connection                       PQ exchange          Without P-256
+No.  Host             Service  IP address    Family:Port  Status     TLS baseline  Protocol  Negotiated key exchange  Server identity  Works         Auto       Works      Auto    TLS grade  Expires in  Next step
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-1    web.example      HTTPS    192.0.2.10    IPv4:443     X ACTION   + Passed      TLS 1.3   + X25519MLKEM768         + Verified       + Automatic    –                i Not seen      X Server+CA  A+         64d         Replace key and chain
-2    web.example      POP3S    192.0.2.10    IPv4:995     ! PLAN     + Passed      TLS 1.3   ! X25519                 + Verified       ! Test only    1/1              i Not seen      i None seen  A+         64d         Check preferences
-3    web.example      SSH      192.0.2.10    IPv4:22      + OK       –             SSH       + mlkem768x25519-sha256  + Verified       + Automatic    –                i Not seen      i None seen  –          –           No action needed
-4    archive.example  HTTPS    192.0.2.12    IPv4:443     ! PLAN     + Passed      TLS 1.3   ! X25519                 + Verified       ! Failed (40)  0/1              i Not seen      i None seen  A+         64d         Check TLS groups
-5    vpn.example      SSH      2001:db8::14  IPv6:22      ? UNKNOWN  –             –         ? –                      ? Unknown        ? Not tested   –                ? Unknown       ? Unknown    –          –           Check network path
-Automatic PQ exchange 2/4 · Single-group PQ tests passed 1/2 · PQ policy met on 3/5 endpoints · Server verified on 3/3 qualifying endpoints
+1    web.example      HTTPS    192.0.2.10    IPv4:443     ! REVIEW   + Passed      TLS 1.3   + X25519MLKEM768         + Verified       + Yes         + Yes      ? Unknown  ! No    A+         64d         Test without P-256
+2    web.example      POP3S    192.0.2.10    IPv4:995     ! REVIEW   + Passed      TLS 1.3   ! X25519                 + Verified       + Yes         ! No       + Yes      + Yes   A+         64d         Check preferences
+3    web.example      SSH      192.0.2.10    IPv4:22      + OK       –             SSH       + mlkem768x25519-sha256  + Verified       + Yes         + Yes      –          –       –          –           No action needed
+4    archive.example  HTTPS    192.0.2.12    IPv4:443     X ACTION   + Passed      TLS 1.3   ! X25519                 + Verified       ! Failed      ! No       + Yes      + Yes   A+         64d         Check X25519MLKEM768
+5    vpn.example      SSH      2001:db8::14  IPv6:22      ? UNKNOWN  –             –         ? –                      ? Unknown        ? Not tested  ? Unknown  –          –       –          –           Check network path
+Automatic PQ exchange 2/4 · Single-group PQ tests passed 1/2 · PQ policy met on 3/5 endpoints · Server verified on 3/3 qualifying endpoints · Verified PQ without P-256 on 1/3 TLS endpoints (0 automatic)
 Exit code 1 · PQ policy unconfirmed on one or more addresses.
 Use --strict to fail on any service status other than OK.
 
 DETAIL TABLES · Section, --tables name and row count
-2 baseline (3) · 3 names (3) · 4 pq (5) · 5 groups (3) · 6 ssh-groups (2) · 7 p256 (5) · 8 validity (3) · 9 actions (5) · 10 cert (9) · 11 identity (5) · 12 ssh (2) · 13 tls (3) · 14 findings (3) · 15 probes (7)
+2 actions (5) · 3 routes (3) · 4 layers (18) · 5 baseline (3) · 6 names (3) · 7 pq (5) · 8 groups (3) · 9 ssh-groups (2) · 10 p256 (5) · 11 validity (3) · 12 cert (9) · 13 identity (5) · 14 ssh (2) · 15 tls (3) · 16 findings (3) · 17 alerts (1)
+· 18 probes (7)
 
-2 NETWORK AND TLS CHECKS · --tables baseline
+2 NEXT STEPS BY SERVICE · --tables actions
+Start with ACTION. Host rows apply to the hostname and port. Rows with an IP describe one endpoint. Optional P-256 support alone needs no change.
+No.  IP address    Host             Service:Port  Priority   Finding                                                 What to do                                                         How to verify
+───  ────────────  ───────────────  ────────────  ─────────  ──────────────────────────────────────────────────────  ─────────────────────────────────────────────────────────────────  ────────────────────────────────────────────────────────────
+4    192.0.2.12    archive.example  HTTPS:443     X ACTION   No PQ exchange confirmed · Failed (40)                  Check the TLS library and groups on the proxy or service that      Retry on this address. Look for X25519MLKEM768 and Verified.
+                                                                                                                     terminates TLS. Enable X25519MLKEM768 where supported.
+5    2001:db8::14  vpn.example      SSH:22        ? UNKNOWN  Connection timed out                                    Check the network path and retry with a longer --pqc-timeout.      Repeat the affected check.
+1    192.0.2.10    web.example      HTTPS:443     ! REVIEW   P-256 CA key in the verified path                       First run --test-without-p256. If avoiding P-256 is required, ask  Check Both in routes on every address.
+                                                                                                                     the issuer for a chain without P-256 CA keys.
+1    192.0.2.10    web.example      HTTPS:443     ! REVIEW   Server uses a P-256 key                                 First run --test-without-p256. If avoiding P-256 is required,      Check Both in routes on every address.
+                                                                                                                     check for an alternate certificate. Provision a compatible
+                                                                                                                     non-P-256 key if needed.
+2    192.0.2.10    web.example      POP3S:995     ! REVIEW   PQ worked on request, automatic exchange was classical  Compare group order and key shares on the client and listener. PQ  PQ Auto should read Yes.
+                                                                                                                     worked in a separate test.
+
+3 TLS · PQ EXCHANGE WITHOUT P-256 · --tables routes
+Both goals require one verified connection with PQ exchange and no P-256 in the exchange, server key or locally verified certificate path. Proof names that attempt. The restricted test requests both. The last column shows any extra classical
+test, which cannot prove PQ.
+No.  IP address  Host             Service:Port  Both work  Both auto  Proof           Restricted test  Restricted signature  Test details                                           Classical without P-256
+───  ──────────  ───────────────  ────────────  ─────────  ─────────  ──────────────  ───────────────  ────────────────────  ─────────────────────────────────────────────────────  ───────────────────────
+1    192.0.2.10  web.example      HTTPS:443     Unknown    No         –               Not run          –                     Use --test-without-p256 for a separate TLS 1.3 trial.  –
+2    192.0.2.10  web.example      POP3S:995     Yes        No         X25519MLKEM768  Not run          –                     Use --test-without-p256 for a separate TLS 1.3 trial.  –
+4    192.0.2.12  archive.example  HTTPS:443     Failed     No         –               Not run          –                     Use --test-without-p256 for a separate TLS 1.3 trial.  –
+
+4 AUTOMATIC CONNECTION BY LAYER · --tables layers
+Read down each address. The key exchange establishes secrets. The signature authenticates the server. TLS path checks use this scanner’s trust store. Data encryption is a separate step.
+No.  IP address    Host             Service:Port  Layer             Observed                Meaning
+───  ────────────  ───────────────  ────────────  ────────────────  ──────────────────────  ─────────────────────────────────────────────────────────────
+1    192.0.2.10    web.example      HTTPS:443     Key exchange      X25519MLKEM768          PQ exchange and verified identity
+1    192.0.2.10    web.example      HTTPS:443     Server signature  ecdsa_secp256r1_sha256  Classical signature
+1    192.0.2.10    web.example      HTTPS:443     Verified path     P-256 → P-256 → P-384   Server first, local trust anchor last
+1    192.0.2.10    web.example      HTTPS:443     Data encryption   TLS_AES_256_GCM_SHA384  Cipher suite on this connection
+1    192.0.2.10    web.example      HTTPS:443     Without P-256     No                      P-256 server signature
+2    192.0.2.10    web.example      POP3S:995     Key exchange      X25519                  Classical exchange
+2    192.0.2.10    web.example      POP3S:995     Server signature  ecdsa_secp384r1_sha384  Classical signature
+2    192.0.2.10    web.example      POP3S:995     Verified path     P-384 → P-384 → P-384   Server first, local trust anchor last
+2    192.0.2.10    web.example      POP3S:995     Data encryption   TLS_AES_256_GCM_SHA384  Cipher suite on this connection
+2    192.0.2.10    web.example      POP3S:995     Without P-256     Yes                     No P-256 in the exchange, server key or locally verified path
+3    192.0.2.10    web.example      SSH:22        Key exchange      mlkem768x25519-sha256   PQ exchange and verified identity
+3    192.0.2.10    web.example      SSH:22        Host key          ssh-ed25519             Classical signature
+4    192.0.2.12    archive.example  HTTPS:443     Key exchange      X25519                  Classical exchange
+4    192.0.2.12    archive.example  HTTPS:443     Server signature  ecdsa_secp384r1_sha384  Classical signature
+4    192.0.2.12    archive.example  HTTPS:443     Verified path     P-384 → P-384 → P-384   Server first, local trust anchor last
+4    192.0.2.12    archive.example  HTTPS:443     Data encryption   TLS_AES_256_GCM_SHA384  Cipher suite on this connection
+4    192.0.2.12    archive.example  HTTPS:443     Without P-256     Yes                     No P-256 in the exchange, server key or locally verified path
+5    2001:db8::14  vpn.example      SSH:22        Connection        Incomplete              timeout
+
+5 NETWORK AND TLS CHECKS · --tables baseline
 One result per hostname and port. DNS shows local name resolution. A dash under CNAME means no alias recorded. Ping is advisory. Unknown can mean an older report lacks the ping setting. Trust + name checks the certificate chain and hostname
 with Python. See findings for failures.
 No.  Host             Service:Port  CNAME         Ping      DNS     TCP     Trust + name  Date check  Expires (UTC)  Days left  Revocation              TLS grade  Worst finding  TLS baseline
@@ -41,7 +88,7 @@ No.  Host             Service:Port  CNAME         Ping      DNS     TCP     Trus
 2    web.example      POP3S:995     edge.example  Reply     Passed  Passed  Verified      Valid       2027-02-18     64         No revocation reported  A+         None reported  Passed
 4    archive.example  HTTPS:443     -             No reply  Passed  Passed  Verified      Valid       2027-02-18     64         No revocation reported  A+         None reported  Passed
 
-3 DNS AND CERTIFICATE NAMES · --tables names
+6 DNS AND CERTIFICATE NAMES · --tables names
 Resolved addresses come from the local resolver. The certificate columns list the common name and recorded DNS subject alternative names. See Trust + name for the verification result.
 No.  Host             Service:Port  Resolved IP addresses  Common name      DNS names in certificate
 ───  ───────────────  ────────────  ─────────────────────  ───────────────  ────────────────────────
@@ -49,7 +96,7 @@ No.  Host             Service:Port  Resolved IP addresses  Common name      DNS 
 2    web.example      POP3S:995     192.0.2.10             web.example      web.example, www.example
 4    archive.example  HTTPS:443     192.0.2.12             archive.example  archive.example
 
-4 POST-QUANTUM KEY EXCHANGE · --tables pq
+7 POST-QUANTUM KEY EXCHANGE · --tables pq
 The first connection uses the test client’s normal group list. Trials request one PQ group at a time. Verified groups require a successful server identity check on that same PQ connection.
 No.  IP address    Host             Service:Port  Negotiated key exchange  PQ result    PQ tests passed  Working PQ groups      Verified PQ groups     Classical worked  PQ test failures
 ───  ────────────  ───────────────  ────────────  ───────────────────────  ───────────  ───────────────  ─────────────────────  ─────────────────────  ────────────────  ────────────────────────
@@ -59,7 +106,7 @@ No.  IP address    Host             Service:Port  Negotiated key exchange  PQ re
 4    192.0.2.12    archive.example  HTTPS:443     X25519                   Failed (40)  0/1              –                      –                      Yes               1× Handshake failed (40)
 5    2001:db8::14  vpn.example      SSH:22        –                        Not tested   –                –                      –                      Unknown           –
 
-5 TLS 1.3 · POST-QUANTUM GROUPS · --tables groups
+8 TLS 1.3 · POST-QUANTUM GROUPS · --tables groups
 Auto = negotiated without forcing a group. Passed = confirmed separately. Unavailable = this client could not test the group. Not tested = no attempt recorded. See Verified PQ groups for trust checks. Alert 40 = handshake failed. Alert 70 =
 protocol version rejected.
 No.  IP address  Host             Service:Port  X25519MLKEM768  SecP256r1MLKEM768  SecP384r1MLKEM1024  MLKEM768     MLKEM1024    MLKEM512
@@ -68,7 +115,7 @@ No.  IP address  Host             Service:Port  X25519MLKEM768  SecP256r1MLKEM76
 2    192.0.2.10  web.example      POP3S:995     Passed          Unavailable        Unavailable         Unavailable  Unavailable  Unavailable
 4    192.0.2.12  archive.example  HTTPS:443     Alert 40        Unavailable        Unavailable         Unavailable  Unavailable  Unavailable
 
-6 SSH · POST-QUANTUM GROUPS · --tables ssh-groups
+9 SSH · POST-QUANTUM GROUPS · --tables ssh-groups
 Auto = negotiated without forcing a group. Passed = confirmed separately. Unavailable = this client could not test the group. Not tested = no attempt recorded. See Verified PQ groups for trust checks. Offered = advertised only. No offer =
 absent from the recorded server list.
 No.  IP address    Host         Service:Port  mlkem768x25519-sha256  mlkem768nistp256-sha256  mlkem1024nistp384-sha384  sntrup761x25519-sha512  sntrup761x25519-sha512@openssh.com
@@ -76,8 +123,8 @@ No.  IP address    Host         Service:Port  mlkem768x25519-sha256  mlkem768nis
 3    192.0.2.10    web.example  SSH:22        Auto                   Unavailable              Unavailable               Unavailable             Unavailable
 5    2001:db8::14  vpn.example  SSH:22        Not tested             Unavailable              Unavailable               Unavailable             Unavailable
 
-7 P-256 KEY EXCHANGE AND SIGNING KEYS · --tables p256
-TLS 1.2 and 1.3 test standalone P-256. Auto = negotiated on the first connection. Extra test = used only when requested separately. Passed = connection succeeded. The hybrid column requires both P-256 and ML-KEM.
+10 P-256 KEY EXCHANGE AND SIGNING KEYS · --tables p256
+TLS 1.2 and 1.3 test standalone P-256. Auto = negotiated on the first connection. Extra test = worked on request. This alone needs no change. The hybrid column combines P-256 and ML-KEM. See layers for actual use.
 No.  IP address    Host             Service:Port  P-256 exchange  P-256 TLS 1.2  P-256 TLS 1.3  Server or host key  CA key         P-256 + ML-KEM
 ───  ────────────  ───────────────  ────────────  ──────────────  ─────────────  ─────────────  ──────────────────  ─────────────  ──────────────
 1    192.0.2.10    web.example      HTTPS:443     Not seen        Not tested     Not tested     Yes                 Verified path  Unavailable
@@ -86,7 +133,7 @@ No.  IP address    Host             Service:Port  P-256 exchange  P-256 TLS 1.2 
 4    192.0.2.12    archive.example  HTTPS:443     Not seen        Not tested     Not tested     None seen           None seen      Unavailable
 5    2001:db8::14  vpn.example      SSH:22        Unknown         –              –              Unknown             –              Unavailable
 
-8 CERTIFICATE VALIDITY · --tables validity
+11 CERTIFICATE VALIDITY · --tables validity
 Server certificate dates are in UTC. Days left and renewal status refer to the scan time. These checks apply to the hostname and port, which may have several addresses.
 No.  Host             Service:Port  Valid from  Valid until  Days left  Date check  Renewal          Revocation              Issuer
 ───  ───────────────  ────────────  ──────────  ───────────  ─────────  ──────────  ───────────────  ──────────────────────  ──────────────
@@ -94,17 +141,7 @@ No.  Host             Service:Port  Valid from  Valid until  Days left  Date che
 2    web.example      POP3S:995     2026-11-20  2027-02-18   64         Valid       No date warning  No revocation reported  CN=Demo Issuer
 4    archive.example  HTTPS:443     2026-11-20  2027-02-18   64         Valid       No date warning  No revocation reported  CN=Demo Issuer
 
-9 NEXT STEPS · --tables actions
-Which action takes priority? Numbers refer to the overview.
-No.  Priority   Finding                             Next step
-───  ─────────  ──────────────────────────────────  ────────────────────────────────────────────────────────────────────────────────────────
-1    X ACTION   P-256 CA key in the verified path   Check the chain with your certificate authority. Plan a chain with no P-256 issuer keys.
-1    X ACTION   Server uses a P-256 key             Plan a new server key, reissue the certificate, and check client compatibility.
-5    ? UNKNOWN  Connection timed out                Check the network path and retry with a longer --pqc-timeout.
-2    ! PLAN     PQ available, classical by default  Check group preferences on both ends. Aim for X25519MLKEM768.
-4    ! PLAN     No PQ exchange confirmed            Check TLS 1.3 and the X25519MLKEM768 group on the TLS endpoint.
-
-10 CERTIFICATE CHAIN · --tables cert
+12 CERTIFICATE CHAIN · --tables cert
 Verified = locally validated path. Sent = additional certificate supplied by the server. See validity for dates.
 No.  IP address  Host             Service:Port  Role          Public key  Evidence  Certificate name
 ───  ──────────  ───────────────  ────────────  ────────────  ──────────  ────────  ──────────────────
@@ -118,7 +155,7 @@ No.  IP address  Host             Service:Port  Role          Public key  Eviden
 4    192.0.2.12  archive.example  HTTPS:443     Intermediate  P-384       Verified  CN=Demo Issuer
 4    192.0.2.12  archive.example  HTTPS:443     Root          P-384       Verified  CN=Demo Root
 
-11 SERVER IDENTITY · --tables identity
+13 SERVER IDENTITY · --tables identity
 The signature and verification describe the ordinary connection. A separate PQ signature test needs a working PQ exchange and compatible signature algorithms.
 No.  IP address    Host             Service:Port  Server signature        Server verified  PQ signature test
 ───  ────────────  ───────────────  ────────────  ──────────────────────  ───────────────  ────────────────────────
@@ -128,14 +165,14 @@ No.  IP address    Host             Service:Port  Server signature        Server
 4    192.0.2.12    archive.example  HTTPS:443     ecdsa_secp384r1_sha384  Verified         Skipped (no PQ exchange)
 5    2001:db8::14  vpn.example      SSH:22        –                       Unknown          Skipped (no PQ exchange)
 
-12 SSH HOST KEYS · --tables ssh
+14 SSH HOST KEYS · --tables ssh
 Verify fingerprints independently. A successful handshake does not establish user access.
 No.  IP address    Host         Service:Port  Host key     Trust     Fingerprint
 ───  ────────────  ───────────  ────────────  ───────────  ────────  ───────────────────
 3    192.0.2.10    web.example  SSH:22        ssh-ed25519  Verified  SHA256:ExampleValue
 5    2001:db8::14  vpn.example  SSH:22        –            Unknown   –
 
-13 WEB AND TLS · --tables tls
+15 WEB AND TLS · --tables tls
 These hostname checks use Python’s TLS client. OpenSSL may negotiate a different connection. See validity for certificate dates.
 No.  Host             Service:Port  Python TLS  Cipher suite            HTTP check     TLS grade  Worst finding  Scan mode  All grades  testssl.sh exit
 ───  ───────────────  ────────────  ──────────  ──────────────────────  ─────────────  ─────────  ─────────────  ─────────  ──────────  ───────────────
@@ -143,7 +180,7 @@ No.  Host             Service:Port  Python TLS  Cipher suite            HTTP che
 2    web.example      POP3S:995     TLSv1.3     TLS_AES_256_GCM_SHA384  Not tested     A+         None reported  rating     A+          0
 4    archive.example  HTTPS:443     TLSv1.3     TLS_AES_256_GCM_SHA384  HTTP detected  A+         None reported  rating     A+          0
 
-14 ERRORS AND NOTES · --tables findings
+16 ERRORS AND NOTES · --tables findings
 Baseline failures and warnings apply to the hostname and port. Address-specific errors include an IP. Use --raw-details for full diagnostics.
 No.  IP address    Host             Service:Port  Source           Message
 ───  ────────────  ───────────────  ────────────  ───────────────  ─────────────────────────────────────
@@ -151,7 +188,13 @@ No.  IP address    Host             Service:Port  Source           Message
 4    192.0.2.12    archive.example  HTTPS:443     Forced PQ tests  0/1 succeeded · 1× handshake alert 40
 5    2001:db8::14  vpn.example      SSH:22        Diagnostic       Timeout
 
-15 HANDSHAKE ATTEMPTS · --tables probes
+17 TLS ALERTS BY TEST · --tables alerts
+Each alert describes one type of handshake attempt. A failed signature test can coexist with a successful PQ exchange. Use probes for individual attempts.
+No.  IP address  Host             Service:Port  Test             TLS alert  Count  Meaning
+───  ──────────  ───────────────  ────────────  ───────────────  ─────────  ─────  ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+4    192.0.2.12  archive.example  HTTPS:443     PQ group trials  40         1      No acceptable combination of handshake parameters. Compare the requested test with the automatic connection.
+
+18 HANDSHAKE ATTEMPTS · --tables probes
 Automatic = no group forced. The protocol and key exchange columns show completed handshakes only.
 No.  IP address    Host             Service:Port  Requested test  Outcome             Protocol  Negotiated key exchange  Server signature        Server verified
 ───  ────────────  ───────────────  ────────────  ──────────────  ──────────────────  ────────  ───────────────────────  ──────────────────────  ───────────────
@@ -166,5 +209,5 @@ No.  IP address    Host             Service:Port  Requested test  Outcome       
 SCOPE
 Synthetic data · no network connections
 A post-quantum key exchange can still use a classical signature to verify the server.
-Chrome can build a different certificate path. Its planned March 15, 2027 change covers P-256 CA keys in chains to the Chrome Root Store. Private roots trusted only locally are outside this change.
+The verified path uses local trust anchors. A browser may build a different path. Confirm the applicable CA policy before changing certificates.
 SSH ignores personal configuration and sends no login credentials. Servers may log these checks.

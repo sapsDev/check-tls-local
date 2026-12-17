@@ -162,7 +162,8 @@ def tool_paths(args):
         args.pqc_openssl = default_openssl()
     for attr in ("pqc_openssl", "pqc_ssh"):
         path = os.path.expanduser(getattr(args, attr))
-        setattr(args, attr, shutil.which(path) or path)
+        selected = shutil.which(path)
+        setattr(args, attr, os.path.abspath(selected) if selected else path)
     for attr in ("pqc_ca_file", "pqc_known_hosts"):
         path = getattr(args, attr)
         if path:

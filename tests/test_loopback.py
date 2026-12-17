@@ -160,7 +160,7 @@ class Loopback(unittest.TestCase):
         address = report["pqc"]["results"][0]
         self.assertEqual(address["address"], HOST)
         service = report["admin"]["services"][0]
-        self.assertIn(service["status"], ("OK", "UNKNOWN", "PLAN", "ACTION"))
+        self.assertIn(service["status"], ("OK", "UNKNOWN", "REVIEW", "ACTION"))
         self.assertIn(service["status"], stdout.upper())
         self.assertIn(service["status"], html.upper())
         self.assertIn(HOST, html)
@@ -401,7 +401,7 @@ class TLSTests(Loopback):
         self.assertTrue(r["policy_identity_verified"])
         self.assertIn(r["p256_kex"], ("UNKNOWN", "NOT_PROVEN"))
         self.assertEqual(r["default_probe"]["chain"][0]["curve"], "P-256")
-        self.assertEqual(service["status"], "ACTION")
+        self.assertEqual(service["status"], "REVIEW")
         codes = {issue["code"] for issue in service["issues"]}
         self.assertIn("P256_LEAF", codes)
         self.assertFalse({"P256_KEX", "P256_CA", "P256_CA_SENT"} & codes)
@@ -447,7 +447,10 @@ class TLSTests(Loopback):
         self.assertIn("X25519MLKEM768", r["successful_groups"])
         self.assertIn(r["p256_kex"], ("CONFIRMED", "DEFAULT"))
         self.assertEqual(r["fallback"], "YES")
-        self.assertNotEqual(service["status"], "OK")
+        issue = next(i for i in service["issues"] if i["code"] == "P256_KEX")
+        self.assertEqual(issue["tone"], "info" if r["p256_kex"] == "CONFIRMED" else "warn")
+        if r["default_probe"]["verified_path"]["status"] == "verified":
+            self.assertEqual(service["status"], "OK" if r["p256_kex"] == "CONFIRMED" else "REVIEW")
 
     def test_hybrid_with_p256_is_not_a_plain_p256_exchange(self):
         if "secp256r1mlkem768" not in self.groups:

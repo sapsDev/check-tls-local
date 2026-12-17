@@ -14,7 +14,8 @@ from .demo import example_report
 from .engine import provision_testssl, run_testssl, testssl_supports_rating_only
 from .model import RevocationCache, ScanError
 from .options import build_parser, load_hostnames, parse_services
-from .probes import SSH_MLKEM_KEX, SSH_PQ_KEX, TLS_PQ_GROUPS, pq_scan_endpoint, read_clients
+from .preflight import print_readiness, readiness
+from .probes import pq_command, pq_scan_endpoint, read_clients
 from .reports import finish_reports, show_saved_report
 from .runtime import configure_output, plain_text, tool_paths
 from .tables import TABLE_CATALOG, selected_tables
@@ -39,6 +40,12 @@ def validate_options(parser, args):
         args.http_mode = "no"
     if args.raw_details and args.details == "none":
         parser.error("--raw-details requires a detail view")
+    if (args.require_ready or args.test_without_p256) and (
+        args.demo or args.from_json or args.prepare_testssl or args.pqc == "off"
+    ):
+        parser.error(
+            "--require-ready and --test-without-p256 require live algorithm checks or --check-tools"
+        )
     if args.demo and args.check_tools:
         parser.error("use --demo and --check-tools separately")
     if (args.demo or args.check_tools) and (
@@ -180,55 +187,69 @@ def baseline_checks(args, targets, engine):
     return results
 
 
-def check_tools(args):
-    caps, labels = read_clients(args, True, True)
-    print("LOCAL TOOLS · No server connections")
-    print("Python", sys.version.split()[0], "·", ssl.OPENSSL_VERSION)
-    for label in labels:
-        print(plain_text(label))
-    try:
-        from cryptography.x509 import verification
-
-        path_check = hasattr(verification, "PolicyBuilder")
-    except (ImportError, OSError):
-        path_check = False
-    if path_check:
-        print("Independent local certificate path checks available.")
+def inspect_clients(args, parser, tls, ssh):
+    """Check only selected clients. This runs before provisioning, DNS and remote tests."""
+    if args.test_without_p256 and not tls:
+        parser.error("--test-without-p256 requires a TLS service")
+    for selected, path in ((tls, args.pqc_ca_file), (ssh, args.pqc_known_hosts)):
+        if selected and path and not (os.path.isfile(path) and os.access(path, os.R_OK)):
+            parser.error(f"cannot read trust file {plain_text(path)}")
+    if args.pqc == "off":
+        # The certificate checks still require the external executable.
+        args.client_versions = {}
+        rc, out, _ = pq_command([args.pqc_openssl, "version"], args.pqc_timeout)
+        if rc == 0 and out.strip():
+            args.client_versions["TLS"] = out.strip().splitlines()[0]
+        capabilities, clients = {}, []
     else:
-        print("For independent certificate path checks, install cryptography 42 or newer.")
-    ssh_groups = SSH_MLKEM_KEX if args.pqc_policy == "nist" else SSH_PQ_KEX
-    tls_ok = any(g.lower() in caps["tls_groups"] for g in TLS_PQ_GROUPS)
-    ssh_ok = any(g in caps["ssh_kex"] for g in ssh_groups)
-    for protocol, supported in [("TLS", tls_ok), ("SSH", ssh_ok)]:
+        capabilities, clients = read_clients(args, tls, ssh)
+    args.readiness, gaps = readiness(args, capabilities, tls, ssh)
+    if args.check_tools:
+        print_readiness(args, sys.stdout)
+    elif args.progress or (gaps and args.require_ready):
+        print_readiness(args, sys.stderr)
+    if gaps and args.require_ready:
+        parser.error("local checks incomplete · " + ", ".join(gaps) + " · no servers contacted")
+    return capabilities, clients, gaps
+
+
+def check_tools(args, parser, services):
+    if services:
+        tls = any(label != "SSH" for label in services.values())
+        ssh = "SSH" in services.values()
+    else:
+        tls = not args.ssh_only
+        ssh = args.pqc != "off"
+    _, _, gaps = inspect_clients(args, parser, tls, ssh)
+    if gaps:
+        print("Local checks incomplete · " + ", ".join(gaps))
+    else:
         print(
-            protocol,
-            "· suitable exchange available" if supported else "· check the local client and policy",
+            "Local PQ exchange checks ready."
+            if args.pqc != "off"
+            else "Local baseline tools available."
         )
-    return int(not (tls_ok and ssh_ok))
+    return int(bool(gaps))
 
 
 def run_checks(args, parser, services):
-    for path in (args.pqc_known_hosts, args.pqc_ca_file):
-        if path and not (os.path.isfile(path) and os.access(path, os.R_OK)):
-            parser.error(f"cannot read trust file {path}")
     args.service_types = build_targets(parser, args, services)
     tls = [(host, port) for proto, host, port in args.service_types if proto == "TLS"]
+    has_ssh = any(protocol == "SSH" for protocol, _, _ in args.service_types)
+    capabilities, clients, _ = inspect_clients(args, parser, bool(tls), has_ssh)
     baseline = [] if args.pqc_only else tls
     if not baseline:
         args.tls_scan = "off"
     engine = prepare_engine(parser, args) if args.tls_scan != "off" else None
     results = baseline_checks(args, baseline, engine)
     probes = []
-    capabilities, clients = {}, []
     if args.pqc != "off":
-        has_ssh = any(protocol == "SSH" for protocol, _, _ in args.service_types)
-        capabilities, clients = read_clients(args, bool(tls), has_ssh)
         for protocol, host, port in args.service_types:
             probes.extend(pq_scan_endpoint(protocol, host, port, args, capabilities))
     if baseline:
         clients.insert(
             0,
-            f"Baseline · Python {sys.version.split()[0]} · {ssl.OPENSSL_VERSION} · {args.pqc_openssl}",
+            f"Baseline · Python {sys.version.split()[0]} · {ssl.OPENSSL_VERSION}",
         )
     return finish_reports(results, probes, args, clients, capabilities, engine)
 
@@ -238,6 +259,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     services = parse_services(args, parser)
     if args.list_tables:
+        if args.require_ready or args.test_without_p256:
+            parser.error("--list-tables cannot run local or remote checks")
         print("DETAIL TABLES · Select with --tables baseline,pq,groups,p256,cert or --tables all")
         for key, (label, explanation, _) in TABLE_CATALOG.items():
             print(f"  {key:10}  {label} · {explanation}")
@@ -258,7 +281,7 @@ def main(argv=None):
         return 0
     tool_paths(args)
     if args.check_tools:
-        return check_tools(args)
+        return check_tools(args, parser, services)
     return run_checks(args, parser, services)
 
 

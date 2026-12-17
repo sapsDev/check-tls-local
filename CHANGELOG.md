@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.9.0 · December 17, 2026
+
+- Show **Works** and **Auto** for PQ exchange and TLS without P-256. A positive answer requires verified identity on the same connection. Compare both goals together in `routes`, follow the automatic connection in `layers` and look up TLS failures in `alerts`. The 17 detail tables include next steps and verification advice by service in `actions`.
+- Check local client paths, versions and algorithm lists before contacting targets. Select protocols with `--check-tools --services https` or `--services ssh`. Use `--require-ready` to stop with exit 2 if the required local exchange capability is missing.
+- Add `--test-without-p256` for a restricted PQ handshake and, when needed, a classical fallback. Check the server key and locally verified TLS path through the trust anchor. Only a verified PQ connection can demonstrate both goals.
+- Replace **PLAN** with **REVIEW**. Treat optional P-256 key exchange as information and its automatic use, TLS server keys and verified issuer keys as review items. Rejection of all tested PQ groups with no successful exchange is **ACTION** under `--pqc require`. Use `--strict` to fail on any service status other than OK.
+- Reopen JSON reports from 2.6.0 through 2.8.1 with the new layout while retaining their original priorities and exit codes.
+
 ## 2.8.1 · December 17, 2026
 
 - Restore the general TLS result in the terminal and HTML overview. Show one baseline per hostname and port alongside the per-address handshake results.

@@ -37,7 +37,7 @@ class BaselineReport(unittest.TestCase):
         report = assessment.build_admin_report(self.base, self.probes + [extra], self.args, [])
         summary = report["endpoints"]
         self.assertEqual(len(summary), 6)
-        self.assertEqual(summary[0]["status"], "ACTION")
+        self.assertEqual(summary[0]["status"], "REVIEW")
         self.assertEqual([r["tls_baseline"] for r in summary], ["Passed"] * 4 + ["–"] * 2)
         rows = records(report, "baseline")
         self.assertEqual([r["Service:Port"] for r in rows], ["HTTPS:443", "POP3S:995", "HTTPS:443"])
