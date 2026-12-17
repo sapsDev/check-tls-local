@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from . import SCRIPT_VERSION
 from .evidence import add_issue, assess_address, baseline_report
+from .exchange import exchange_view, p256_overview
 from .tables import detail_tables
 
 
@@ -71,7 +72,7 @@ def issue_verdict(issues):
     return TONE_STATUS[top["tone"]], action
 
 
-def endpoint_rows(services):
+def endpoint_rows(services, records):
     """Project the saved evidence into one row per address without contacting DNS.
 
     Baseline checks belong to a (host, port) pair. Only probe observations
@@ -79,6 +80,7 @@ def endpoint_rows(services):
     """
     import ipaddress
 
+    index = {(r["protocol"], r["host"], r["port"], r["address"]): r for r in records}
     rows = []
     for number, service in enumerate(services, 1):
         details = service["details"]
@@ -115,6 +117,22 @@ def endpoint_rows(services):
                     row[key], row[key + "_tone"] = detail[key]
                 else:
                     row[key], row[key + "_tone"] = service[key], service[key + "_tone"]
+            if detail:
+                record = index[
+                    service["protocol"], service["host"], service["port"], detail["address"]
+                ]
+                row.update(exchange_view(record, detail))
+                row.update(p256_overview(record, detail, service["issues"]))
+            else:
+                row.update(
+                    pq_result="Off",
+                    pq_result_tone="muted",
+                    auto_exchange="–",
+                    negotiated_protocol="–",
+                    pq_trials="–",
+                    p256_exchange="–",
+                    p256_keys="–",
+                )
             if len(details) > 1:
                 relevant = [
                     finding
@@ -122,6 +140,11 @@ def endpoint_rows(services):
                     if finding["code"] != "MIXED" and finding["address"] in ("", address)
                 ]
                 row["status"], row["action"] = issue_verdict(relevant)
+            if row["action"] == "Check PQ support":
+                if row["pq_result"] == "Failed (70)":
+                    row["action"] = "Check TLS 1.3"
+                elif row["pq_result"] == "Failed (40)":
+                    row["action"] = "Check TLS groups"
             row.update(
                 pq_policy_met=detail["meets_policy"] if detail else None,
                 pq_policy_verified=detail["meets_verified_policy"] if detail else None,
@@ -279,7 +302,7 @@ def build_admin_report(results, pq_results, args, clients):
     return dict(
         version=SCRIPT_VERSION,
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        endpoints=endpoint_rows(services),
+        endpoints=endpoint_rows(services, pq_results),
         tables=detail_tables(services, results, pq_results, args),
         demo=args.demo,
         policy=policy,

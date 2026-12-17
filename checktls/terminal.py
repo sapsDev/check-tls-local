@@ -8,7 +8,15 @@ import re
 import shutil
 
 from .assessment import STATUS_TONE
-from .legend import _exit_summary, _legend, _pq_summary, _report_size, _scope, _status_counts
+from .legend import (
+    _exit_summary,
+    _legend,
+    _pq_summary,
+    _report_size,
+    _scope,
+    _status_counts,
+    _version,
+)
 from .model import serialise_result
 from .runtime import plain_text, terminal_supports_color
 
@@ -76,7 +84,7 @@ class _Terminal:
     def __init__(self, args):
         self.color = ReportColor(args.color, args.palette)
         columns = args.width or shutil.get_terminal_size((150, 24)).columns
-        self.width = max(60, min(columns, 210))
+        self.width = max(60, min(columns, 320))
 
     @staticmethod
     def wrap(value, width):
@@ -92,30 +100,33 @@ class _Terminal:
         print()
         self.line(label, "heading")
 
-    def row(self, values, widths, heading=False):
+    def row(self, values, widths, heading=False, gap=2, markers=True):
         import itertools
 
         cells, tones = [], []
         for value, size in zip(values, widths):
             if isinstance(value, tuple):
                 text, tone = value
-                marker = self.color.MARKERS.get(tone)
+                marker = self.color.MARKERS.get(tone) if markers else None
                 if marker:
                     text = f"{marker} {text}"
             else:
                 text, tone = value, "heading" if heading else "plain"
             cells.append(self.wrap(text, size))
             tones.append(tone)
+        if heading:
+            height = max(map(len, cells))
+            cells = [[""] * (height - len(lines)) + lines for lines in cells]
         for parts in itertools.zip_longest(*cells, fillvalue=""):
             fields = [
                 self.color(text.ljust(size) if i < len(parts) - 1 else text, tone)
                 for i, (text, size, tone) in enumerate(zip(parts, widths, tones))
             ]
-            print("  ".join(fields).rstrip())
+            print((" " * gap).join(fields).rstrip())
 
     def overview(self, report):
         rows = report["endpoints"]
-        layout = _overview_layout(
+        layout, gap = _overview_layout(
             rows,
             self.width,
             any(s["details"] for s in report["services"]),
@@ -123,7 +134,10 @@ class _Terminal:
         )
         for columns in layout:
             self.row(
-                [title for _, title, _ in columns], [size for _, _, size in columns], heading=True
+                [title for _, title, _ in columns],
+                [size for _, _, size in columns],
+                heading=True,
+                gap=gap,
             )
         print("─" * self.width)
         for index, endpoint in enumerate(rows):
@@ -133,6 +147,7 @@ class _Terminal:
                 self.row(
                     [_overview_value(endpoint, key) for key, _, _ in columns],
                     [size for _, _, size in columns],
+                    gap=gap,
                 )
 
     def detail(self, table):
@@ -141,6 +156,16 @@ class _Terminal:
             self.line("No rows match this selection.")
             return
         self.line(table["intro"])
+        # On narrow screens use labels instead of splitting technical terms into fragments.
+        if self.width < 10 * len(headers) and len(headers) > 5:
+            for values in rows:
+                print("─" * self.width)
+                for name, value in zip(headers, values):
+                    self.row(
+                        [name, value],
+                        [min(27, self.width // 3), self.width - min(27, self.width // 3) - 2],
+                    )
+            return
         widths = _detail_widths(headers, rows, self.width)
         self.row(headers, widths, heading=True)
         print("  ".join("─" * size for size in widths))
@@ -149,7 +174,42 @@ class _Terminal:
                 values = list(values)
                 name = values[1][2:]
                 values[1] = (name, STATUS_TONE.get(name, "info"))
-            self.row(values, widths)
+            elif table["id"] in (
+                "groups",
+                "ssh-groups",
+                "p256",
+                "validity",
+                "pq",
+                "identity",
+                "probes",
+            ):
+                values = [self.detail_cell(v, i, table["id"]) for i, v in enumerate(values)]
+            self.row(values, widths, markers=table["id"] == "actions")
+
+    @staticmethod
+    def detail_cell(value, index, table):
+        start = 3 if table == "validity" else 4
+        if index < start:
+            return value
+        if (
+            table == "p256"
+            and 4 <= index <= 8
+            and value in ("Extra test", "Passed", "Auto", "Yes", "Verified path")
+        ):
+            return (value, "warn" if index < 7 else "bad")
+        if value in ("Passed", "Auto", "Automatic", "Verified", "Connected", "Valid"):
+            return (value, "good")
+        if value in ("Expired", "Revoked", "Renew now", "Replace now", "Failed", "Not yet valid"):
+            return (value, "bad")
+        if value.startswith(("Alert ", "Failed (")) or value in (
+            "Check schedule",
+            "None worked",
+            "Test only",
+        ):
+            return (value, "warn")
+        if value in ("Unknown", "Inconclusive", "Timeout", "Not tested", "Offered", "Unavailable"):
+            return (value, "unknown")
+        return value
 
 
 def _overview_value(row, key):
@@ -165,54 +225,99 @@ def _overview_value(row, key):
 def _overview_layout(rows, width, pq, baseline):
     """Keep the full IP address on one line, even on 60-column terminals."""
 
-    def field(key, heading, limit=45):
-        length = max(
+    def content_width(key):
+        return max(
             (
                 len(plain_text(row[key])) + 2 * (key == "status" or key + "_tone" in row)
                 for row in rows
             ),
             default=0,
         )
-        return key, heading, max(len(heading), min(limit, length))
 
-    def span(columns):
-        return sum(w + 2 for _, _, w in columns) - 2
+    def field(key, heading, limit=45):
+        return key, heading, max(len(heading), min(limit, content_width(key)))
+
+    def span(columns, gap=2):
+        return sum(w + gap for _, _, w in columns) - gap
 
     number = field("number", "No.", 7)
     indent = ("", "", 3)
     host = field("host", "Host")
     service = field("service_type", "Service")
     address = [field("address", "IP address", 39), field("family_port", "Family:Port")]
-    verdict = [field("status", "Status"), field("possible", "PQ support")]
+    verdict = [field("status", "Status")]
+    groups = []
+    if pq:
+        groups += [
+            [
+                field("negotiated_protocol", "Protocol"),
+                field("auto_exchange", "Negotiated key exchange"),
+            ],
+            [
+                field("identity", "Server identity"),
+                field("pq_result", "PQ result"),
+                field("pq_trials", "PQ tests passed"),
+            ],
+            [field("p256_exchange", "P-256 exchange"), field("p256_keys", "P-256 keys")],
+        ]
+    if baseline:
+        cert = [field("life", "Expires in")]
+        if any(row["grade"] not in ("–", "-") for row in rows):
+            cert.insert(0, field("grade", "TLS grade"))
+        groups.append(cert)
+    groups.append([field("action", "Next step", 43)])
     first = [number, host, service] + address + verdict
+    cols = first + [col for group in groups for col in group]
+    # Preserve a single physical row on wide terminals, even with long headings.
+    # Prefer wrapping headings over wrapping measured values.
+    if span(cols) <= width:
+        return [cols], 2
+    if span(cols, 1) <= width:
+        return [cols], 1
+    compact = []
+    for key, title, size in cols:
+        longest_word = max(map(len, title.split()))
+        if key == "auto_exchange":
+            longest_word = len("key exchange")
+        elif key == "pq_trials":
+            longest_word = len("PQ tests")
+        compact.append((key, title, min(size, max(longest_word, content_width(key)))))
+    for gap in (2, 1):
+        extra = width - span(compact, gap)
+        if extra >= 0:
+            # Give spare space to multi-line headings, starting with the most ambiguous.
+            for key in (
+                "pq_trials",
+                "auto_exchange",
+                "identity",
+                "p256_exchange",
+                "p256_keys",
+                "life",
+                "grade",
+            ):
+                for i, (k, title, size) in enumerate(compact):
+                    if k != key:
+                        continue
+                    for length in (len(title), len(title.rsplit(" ", 1)[0])):
+                        if 0 < length - size <= extra:
+                            extra -= length - size
+                            compact[i] = (key, title, length)
+                            break
+            return [compact], gap
+
     layout = [first]
     if width - span(first) + host[2] < min(host[2], 16):
         first = [number, host, service] + verdict
         layout = [first, [indent] + address]
     first[1] = ("host", "Host", min(host[2], host[2] + width - span(first)))
-
-    # Move related fields as a group. This keeps adjacent values easy to compare.
-    groups = []
-    if pq:
-        groups.append(
-            [
-                field("standard", "Default", 13),
-                field("identity", "Identity", 12),
-                field("p256", "P-256", 16),
-            ]
-        )
-    if baseline:
-        groups.append([field("grade", "Grade"), field("life", "Left", 7)])
-    action = [field("action", "Next step", 43)]
-    if span(layout[-1] + action + [col for group in groups for col in group]) <= width:
-        groups.append(action)
-    else:
-        groups.insert(0, action)
     for group in groups:
         if span(layout[-1] + group) > width:
             layout.append([indent])
-        layout[-1].extend(group)
-    return layout
+        for column in group:
+            if span(layout[-1] + [column]) > width:
+                layout.append([indent])
+            layout[-1].append(column)
+    return layout, 2
 
 
 def _detail_widths(headers, rows, width):
@@ -220,6 +325,14 @@ def _detail_widths(headers, rows, width):
     desired = [max(len(title), max(len(row[i]) for row in rows)) for i, title in enumerate(headers)]
     desired[0] = min(desired[0], max(4, width // 9))
     remaining = width - 2 * (len(headers) - 1)
+    # Wrap headings first. This keeps full hostnames and IP addresses together.
+    if sum(desired) > remaining:
+        for i in sorted(range(len(headers)), key=lambda i: len(headers[i]), reverse=True):
+            minimum = max(max(map(len, headers[i].split())), max(len(r[i]) for r in rows))
+            if minimum < desired[i]:
+                desired[i] = max(minimum, desired[i] - (sum(desired) - remaining))
+            if sum(desired) <= remaining:
+                break
     widths = [0] * len(headers)
     for count, i in enumerate(sorted(range(len(headers)), key=desired.__getitem__)):
         widths[i] = min(desired[i], remaining // (len(headers) - count))
@@ -232,7 +345,7 @@ def print_security_report(report, results, pq_results, args):
     terminal = _Terminal(args)
     if report["demo"]:
         terminal.line("SAMPLE DATA · No servers contacted", "warn")
-    terminal.line(f"SERVICE CHECK {report['version']} · {report['generated_at']}", "heading")
+    terminal.line(f"SERVICE CHECK {_version(report)} · {report['generated_at']}", "heading")
     terminal.line(f"{_report_size(report)} · {report['policy']}")
     terminal.title("LEGEND · ENDPOINT COUNTS")
     for status, meaning, count in _status_counts(report):
@@ -256,6 +369,10 @@ def print_security_report(report, results, pq_results, args):
     tables = report.get("tables", [])
     if not tables:
         terminal.line("No matching details. Use --details all to show all services.")
+    if tables:
+        sections = " · ".join(f"{i} {t['id']} ({len(t['rows'])})" for i, t in enumerate(tables, 2))
+        terminal.title("DETAIL TABLES · Section, --tables name and row count")
+        terminal.line(sections)
     for index, table in enumerate(tables, 2):
         terminal.title(f"{index} {table['title'].upper()} · --tables {table['id']}")
         terminal.detail(table)

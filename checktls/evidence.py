@@ -262,7 +262,7 @@ def probe_rows(record):
         "ssh_hostkey": "P-256 host key",
         "ssh_kex": "P-256 exchange",
     }
-    yield "Default", record.get("default_probe")
+    yield "Automatic", record.get("default_probe")
     yield from record.get("forced_probes", {}).items()
     for key, probe in record.get("p256_probes", {}).items():
         yield labels.get(key, key), probe

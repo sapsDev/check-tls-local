@@ -40,7 +40,7 @@ def show_saved_report(args, parser):
     try:
         data = json.loads(Path(args.from_json).expanduser().read_text(encoding="utf-8-sig"))
         report = data["admin"]
-        if report["version"] not in ("2.6.0", "2.6.1", SCRIPT_VERSION) or report[
+        if report["version"] not in ("2.6.0", "2.6.1", "2.7.0", SCRIPT_VERSION) or report[
             "exit_code"
         ] not in (0, 1):
             raise ValueError("invalid version or exit code")
@@ -64,6 +64,11 @@ def show_saved_report(args, parser):
                         port=local_result["port"],
                         tls_version=local_result["tls_version"],
                         not_after=local_result["not_after"],
+                        not_before=local_result.get("not_before", "–"),
+                        date_valid=local_result.get("date_valid"),
+                        days_left=local_result.get("days_left"),
+                        issuer=local_result.get("issuer", "–"),
+                        cipher=local_result.get("cipher", "–"),
                         addresses=local_result.get("addresses", []),
                         http_detected=local_result.get("http_detected"),
                     ),
@@ -85,7 +90,7 @@ def show_saved_report(args, parser):
                 )
         if args.sort == "attention":
             report["services"].sort(key=lambda s: STATUS_ORDER.index(s["status"]))
-        report["endpoints"] = endpoint_rows(report["services"])
+        report["endpoints"] = endpoint_rows(report["services"], records)
         report["tables"] = detail_tables(report["services"], local, records, args)
         report["policy"] = "Saved run · " + report["policy"]
         report["original_results"] = originals
@@ -95,7 +100,7 @@ def show_saved_report(args, parser):
         return 0 if report["demo"] else int(report["exit_code"])
     except (KeyError, AttributeError, TypeError, IndexError, ValueError, RecursionError) as exc:
         parser.error(
-            "Expected a complete JSON report from version 2.6.0, 2.6.1 or "
+            "Expected a complete JSON report from version 2.6.0, 2.6.1, 2.7.0 or "
             + SCRIPT_VERSION
             + " · "
             + plain_text(exc)[:140]

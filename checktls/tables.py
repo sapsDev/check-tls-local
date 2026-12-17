@@ -3,75 +3,122 @@
 from __future__ import annotations
 
 from .evidence import certificate_rows, probe_rows, report_short_error
-from .model import (
-    KNOWN_SEVERITIES,
-)
+from .exchange import exchange_view, group_result, p256_version, protocol_used
+from .model import KNOWN_SEVERITIES
+from .probes import SSH_PQ_KEX, TLS_PQ_GROUPS
 from .runtime import plain_text
 
 ISSUE_TAG = {"bad": "X ACTION", "unknown": "? UNKNOWN", "warn": "! PLAN", "info": "i Info"}
+ADDRESS = ["No.", "IP address", "Host", "Service:Port"]
+SERVICE = ["No.", "Host", "Service:Port"]
+GROUP_HELP = (
+    "Auto = negotiated without forcing a group. Passed = confirmed separately. "
+    "Unavailable = this client could not test the group. Not tested = no attempt recorded. "
+    "See Verified PQ groups for trust checks."
+)
 TABLE_CATALOG = {
-    "actions": (
-        "Next steps",
-        "Which action takes priority?",
-        ["No.", "Priority", "Finding", "Next step"],
-    ),
     "pq": (
-        "Key exchange",
-        "What worked on each address? Default shows the test client’s choice. Verified identity must come from the same PQ connection.",
-        [
-            "No.",
-            "IP address",
-            "Default",
-            "Confirmed PQ",
-            "With verified identity",
-            "Classical possible",
+        "Post-quantum key exchange",
+        "The first connection uses the test client’s normal group list. Trials request one PQ group at a time. "
+        "Verified groups require a successful server identity check on that same PQ connection.",
+        ADDRESS
+        + [
+            "Negotiated key exchange",
+            "PQ result",
+            "PQ tests passed",
+            "Working PQ groups",
+            "Verified PQ groups",
+            "Classical worked",
+            "PQ test failures",
         ],
+    ),
+    "groups": (
+        "TLS 1.3 · Post-quantum groups",
+        GROUP_HELP + " Alert 40 = handshake failed. Alert 70 = protocol version rejected.",
+        ADDRESS + list(TLS_PQ_GROUPS),
+    ),
+    "ssh-groups": (
+        "SSH · Post-quantum groups",
+        GROUP_HELP + " Offered = advertised only. No offer = absent from the recorded server list.",
+        ADDRESS + list(SSH_PQ_KEX),
     ),
     "p256": (
-        "P-256 usage",
-        "Where did we observe P-256? Hybrid also uses ML-KEM. Key exchange shows standalone P-256 only.",
-        [
-            "No.",
-            "IP address",
-            "Key exchange",
+        "P-256 key exchange and signing keys",
+        "TLS 1.2 and 1.3 test standalone P-256. Auto = negotiated on the first connection. "
+        "Extra test = used only when requested separately. Passed = connection succeeded. The hybrid column requires both P-256 and ML-KEM.",
+        ADDRESS
+        + [
+            "P-256 exchange",
+            "P-256 TLS 1.2",
+            "P-256 TLS 1.3",
             "Server or host key",
-            "Certificate authority",
-            "Hybrid confirmed",
+            "CA key",
+            "P-256 + ML-KEM",
         ],
+    ),
+    "validity": (
+        "Certificate validity",
+        "Server certificate dates are in UTC. Days left and renewal status refer to the scan time. "
+        "These checks apply to the hostname and port, which may have several addresses.",
+        SERVICE
+        + [
+            "Valid from",
+            "Valid until",
+            "Days left",
+            "Date check",
+            "Renewal",
+            "Revocation",
+            "Issuer",
+        ],
+    ),
+    "actions": (
+        "Next steps",
+        "Which action takes priority? Numbers refer to the overview.",
+        ["No.", "Priority", "Finding", "Next step"],
     ),
     "cert": (
         "Certificate chain",
-        "Which key belongs to whom? Verified identifies a locally validated path. Sent alone does not establish trust.",
-        ["No.", "IP address", "Role", "Key", "Evidence", "Certificate name"],
+        "Verified = locally validated path. Sent = additional certificate supplied by the server. See validity for dates.",
+        ADDRESS + ["Role", "Public key", "Evidence", "Certificate name"],
     ),
     "identity": (
         "Server identity",
-        "Did the client verify the server? The signature identifies the server. Key exchange protects confidentiality.",
-        ["No.", "IP address", "Server signature", "Default identity", "PQ signature test"],
+        "The signature and verification describe the ordinary connection. A separate PQ signature test needs a working PQ exchange and compatible signature algorithms.",
+        ADDRESS + ["Server signature", "Server verified", "PQ signature test"],
     ),
     "ssh": (
         "SSH host keys",
-        "Which key did the server present? Verify fingerprints independently. A handshake does not prove user access.",
-        ["No.", "IP address", "Host key", "Trust", "Fingerprint"],
+        "Verify fingerprints independently. A successful handshake does not establish user access.",
+        ADDRESS + ["Host key", "Trust", "Fingerprint"],
     ),
     "tls": (
         "Web and TLS",
-        "How did the baseline checks perform? The grade and remaining certificate lifetime apply to the hostname and port.",
-        ["No.", "Python TLS", "Grade", "Expires", "Left", "Revocation", "Worst finding"],
+        "These hostname checks use Python’s TLS client. OpenSSL may negotiate a different connection. See validity for certificate dates.",
+        SERVICE + ["Python TLS", "Cipher suite", "HTTP check", "TLS grade", "Worst finding"],
     ),
     "findings": (
         "Errors and notes",
-        "What explains the assessment? Full diagnostics are available in the raw data.",
-        ["No.", "IP address", "Source", "Message"],
+        "Full diagnostics are available in the raw data.",
+        ADDRESS + ["Source", "Message"],
     ),
     "probes": (
         "Handshake attempts",
-        "How did each attempt end? A rejection or timeout alone cannot rule out support.",
-        ["No.", "IP address", "Test", "Outcome", "Negotiated", "Identity"],
+        "Automatic = no group forced. The protocol and key exchange columns show completed handshakes only.",
+        ADDRESS
+        + [
+            "Requested test",
+            "Outcome",
+            "Protocol",
+            "Negotiated key exchange",
+            "Server signature",
+            "Server verified",
+        ],
     ),
 }
 TABLE_ALIASES = dict(
     chain="cert",
+    expiry="validity",
+    algorithms="groups",
     certificates="cert",
     exchange="pq",
     aktionen="actions",
@@ -105,32 +152,45 @@ def selected_tables(args, parser):
         args.details = "all" if keys else "errors"
 
 
-def _p256_cells(record, fields, codes):
-    """Describe key exchange, signing key, issuer and hybrid observations separately."""
+def _p256_cells(record, codes):
+    """Separate the TLS versions, certificate keys and hybrid exchange."""
     default = record.get("default_probe") or {}
     chain = default.get("chain") or []
     complete = default.get("complete")
-    exchange = fields["P-256 · Key exchange"]
-    if fields.get("P-256 · Confirmed with"):
-        exchange += " · " + fields["P-256 · Confirmed with"]
+    labels = {
+        "DEFAULT": "Auto",
+        "CONFIRMED": "Extra test",
+        "OFFERED": "Offered",
+        "NOT_PROVEN": "Not seen",
+    }
+    exchange = labels.get(record.get("p256_kex"), "Unknown")
     if record["protocol"] == "SSH":
-        server = fields.get("P-256 · Host key", "Unknown")
-        issuer = "–"
+        server = labels.get(record.get("p256_hostkey"), "Unknown")
+        issuer = v12 = v13 = "–"
     else:
+        v12, v13 = (p256_version(record, key) for key in ("tls12", "tls13"))
         server = "Unknown"
         if "P256_LEAF" in codes:
             server = "Yes"
         elif complete and chain and chain[0].get("public_key") and not chain[0].get("read_error"):
             server = "None seen"
         if "P256_CA" in codes:
-            issuer = "In local path"
+            issuer = "Verified path"
         elif "P256_CA_SENT" in codes:
             issuer = "Sent only"
         elif not complete or "CHAIN_LIMIT" in codes:
             issuer = "Unknown"
         else:
             issuer = "None seen"
-    return exchange, server, issuer, "Yes" if record.get("p256_hybrid") else "–"
+    hybrid = "SecP256r1MLKEM768" if record["protocol"] == "TLS" else "mlkem768nistp256-sha256"
+    return (
+        exchange,
+        v12,
+        v13,
+        server,
+        issuer,
+        ("Passed" if record.get("p256_hybrid") else group_result(record, hybrid)),
+    )
 
 
 def _probe_cells(record):
@@ -138,12 +198,61 @@ def _probe_cells(record):
         if not probe:
             continue
         if not probe.get("complete"):
-            yield label, report_short_error(probe.get("diagnostic", "")), "–", "–"
+            yield label, report_short_error(probe.get("diagnostic", "")), "–", "–", "–", "–"
             continue
-        negotiated = probe.get("group") or "–"
-        if label in ("PQ signature", "P-256 host key"):
-            negotiated += " · " + (probe.get("signature") or "–")
-        yield label, "Connected", negotiated, "Verified" if probe.get("verified") else "Unverified"
+        yield (
+            label,
+            "Connected",
+            protocol_used(probe, record["protocol"]),
+            probe.get("group") or "–",
+            probe.get("signature") or "–",
+            "Verified" if probe.get("verified") else "Unverified",
+        )
+
+
+def _validity_cells(local, baseline, issues):
+    flags = {i["code"] for i in issues}
+    days = local.days_left
+    check = "Unknown"
+    if days is not None and days < 0:
+        check = "Expired"
+    elif local.date_valid:
+        check = "Valid"
+    elif (
+        local.date_valid is False and local.not_before not in (None, "-", "–") and days is not None
+    ):
+        check = "Not yet valid"
+    renewal = "Unknown"
+    if check == "Expired" or "EXPIRY" in flags:
+        renewal = "Renew now"
+    elif "RENEW_SOON" in flags:
+        renewal = "Check schedule"
+    elif check == "Valid" and days is not None:
+        renewal = "No date warning"
+    if "REVOKED" in flags:
+        renewal = "Replace now"
+    return (
+        local.not_before or "–",
+        local.not_after or "–",
+        days if days is not None else "–",
+        check,
+        renewal,
+        baseline.get("Revocation", "Unknown"),
+        local.issuer or "–",
+    )
+
+
+def _signature_test(record, fields):
+    if fields.get("PQ signature test"):
+        return fields["PQ signature test"]
+    attempt = record.get("pq_auth_probe")
+    if attempt:
+        if attempt.get("complete"):
+            return "No PQ signature observed"
+        return report_short_error(attempt.get("diagnostic", ""))
+    if not record.get("successful_groups"):
+        return "Skipped (no PQ exchange)"
+    return "Not tested"
 
 
 def detail_tables(services, results, pq_results, args):
@@ -166,6 +275,7 @@ def detail_tables(services, results, pq_results, args):
         if not all_details and service["status"] == "OK":
             continue
         proto, host, port = service["protocol"], service["host"], service["port"]
+        target = [host, f"{service['service_type']}:{port}"]
         base = local.get((host, port)) if proto == "TLS" else None
         for issue in service["issues"]:
             tag = ISSUE_TAG[issue["tone"]]
@@ -176,49 +286,49 @@ def detail_tables(services, results, pq_results, args):
             actions.setdefault(item, []).append(str(num))
         if base:
             b = dict(service["baseline"])
+            append("validity", num, *target, *_validity_cells(base.local, b, service["issues"]))
             append(
                 "tls",
                 num,
+                *target,
                 base.local.tls_version,
+                base.local.cipher,
+                b.get("Web service", "–"),
                 service["grade"],
-                base.local.not_after,
-                service["life"],
-                b.get("Revocation", "–"),
                 base.testssl.worst_severity if base.testssl else "–",
             )
             for k, v in service["baseline"]:
                 if k in ("Diagnostic", "Note", "More findings") or k.split()[0] in KNOWN_SEVERITIES:
-                    append("findings", num, "Host", k, v)
+                    append("findings", num, "Host", *target, k, v)
         for d in service["details"]:
             ip = d["address"]
+            who = [num, ip, *target]
             r = index[proto, host, port, ip]
             fields = dict(d["fields"])
             default = r.get("default_probe") or {}
-            fallback = {"YES": "Yes", "NOT_PROVEN": "Unproven"}.get(r.get("fallback"), "Unknown")
+            fallback = {"YES": "Yes", "NOT_PROVEN": "Not seen"}.get(r.get("fallback"), "Unknown")
+            info = exchange_view(r, d)
             append(
                 "pq",
-                num,
-                ip,
+                *who,
                 d["group"],
-                fields["Confirmed PQ"],
-                fields["PQ with verified identity"],
+                info["pq_result"],
+                info["pq_trials"],
+                ", ".join(r.get("successful_groups", [])) or "–",
+                ", ".join(r.get("verified_groups", [])) or "–",
                 fallback,
+                info["pq_failures"],
             )
-            append(
-                "identity",
-                num,
-                ip,
-                d["signature"],
-                d["identity"][0],
-                fields.get(
-                    "PQ signature test", "Unproven" if r.get("pq_auth_probe") else "Not tested"
-                ),
-            )
+            key = "groups" if proto == "TLS" else "ssh-groups"
+            if key in data:
+                append(
+                    key, *who, *(group_result(r, g) for g in TABLE_CATALOG[key][2][len(ADDRESS) :])
+                )
+            append("identity", *who, d["signature"], d["identity"][0], _signature_test(r, fields))
             if proto == "SSH":
                 append(
                     "ssh",
-                    num,
-                    ip,
+                    *who,
                     d["signature"],
                     d["identity"][0],
                     default.get("fingerprint") or "–",
@@ -235,22 +345,22 @@ def detail_tables(services, results, pq_results, args):
             ):
                 certs = list(certificate_rows(r))
                 for row in certs or [["–", "–", "Unknown", "No certificate available"]]:
-                    append("cert", num, ip, *row)
+                    append("cert", *who, *row)
             if (
                 all_details
                 or "p256" in args.tables
                 or d["p256"][0] not in ("None seen", "Unknown")
                 or "P256_UNKNOWN" in codes
             ):
-                append("p256", num, ip, *_p256_cells(r, fields, codes))
+                append("p256", *who, *_p256_cells(r, codes))
             for k in ("Diagnostic", "Path diagnostic", "Forced PQ tests"):
                 if k in fields and (
                     k != "Forced PQ tests" or all_details or not r.get("successful_groups")
                 ):
-                    append("findings", num, ip, k, fields[k])
+                    append("findings", *who, k, fields[k])
             if "probes" in data:
                 for cells in _probe_cells(r):
-                    append("probes", num, ip, *cells)
+                    append("probes", *who, *cells)
     for (tag, title, action), numbers in sorted(
         actions.items(), key=lambda e: "X?!i".index(e[0][0][0])
     ):

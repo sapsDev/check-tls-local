@@ -23,8 +23,8 @@ from .tables import TABLE_CATALOG, selected_tables
 def validate_options(parser, args):
     """Reject contradictory requests before starting processes or network I/O."""
     selected_tables(args, parser)
-    if args.width is not None and not 60 <= args.width <= 210:
-        parser.error("--width must be between 60 and 210")
+    if args.width is not None and not 60 <= args.width <= 320:
+        parser.error("--width must be between 60 and 320")
     if args.warn_days < 0 or args.max_details < 1:
         parser.error("--warn-days must be at least 0 and --max-details must be positive")
     if not all(1 <= p <= 65535 for p in (args.port, args.ssh_port)):
@@ -238,7 +238,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     services = parse_services(args, parser)
     if args.list_tables:
-        print("DETAIL TABLES · Select with --tables pq,p256,cert or --tables all")
+        print("DETAIL TABLES · Select with --tables pq,groups,p256,cert or --tables all")
         for key, (label, explanation, _) in TABLE_CATALOG.items():
             print(f"  {key:10}  {label} · {explanation}")
         return 0
