@@ -3,7 +3,15 @@
 from __future__ import annotations
 
 from .assessment import STATUS_TONE
-from .legend import _exit_summary, _legend, _pq_summary, _report_size, _scope, _status_counts
+from .legend import (
+    _exit_summary,
+    _legend,
+    _pq_summary,
+    _report_size,
+    _scope,
+    _status_counts,
+    _version,
+)
 from .runtime import plain_text, save_private_report
 
 _REPORT_CSS = """
@@ -42,10 +50,10 @@ thead th{background:#dfe9f6;font-size:13px;vertical-align:bottom}
 .overview thead th:first-child{width:3.5%}
 .overview thead th:nth-child(2){width:15%}
 .overview thead th:nth-child(3){width:6%}
-.overview thead th:nth-child(4){width:13%}
-.overview thead th:nth-child(5){width:8%}
-.overview thead th:nth-child(9){width:9%}
-.overview thead th:last-child{width:14%}
+.overview thead th:nth-child(4){width:10%}
+.overview thead th:nth-child(5){width:7%}
+.overview thead th:nth-child(8){width:9%}
+.overview thead th:last-child{width:9%}
 .overview th,.overview td{padding:12px 6px}
 .overview code{font-size:13px}
 .number{font:600 13px/1.4 ui-monospace,monospace;color:var(--muted)}
@@ -55,6 +63,18 @@ nav a{display:inline-block;padding:6px 12px;border-radius:20px;border:1px solid 
 nav a:hover{background:#dfefff}
 .matrix thead th:first-child{width:4.5rem}
 .matrix td{white-space:pre-line}
+@media screen and (min-width:1301px) {
+.matrix{table-layout:auto}
+.matrix td:nth-child(2){max-width:17rem}
+.matrix td:nth-child(3){max-width:19rem}
+.overview thead th:nth-child(2){width:13%}
+.overview thead th:nth-child(9){width:7.5%}
+.overview thead th:nth-child(10){width:7.5%}
+.overview thead th:nth-child(11){width:5%}
+.overview thead th:nth-child(12){width:7.5%}
+.overview thead th:nth-child(13){width:7.5%}
+}
+
 tbody tr:nth-child(even):not(:target):not(:hover){background:#f7fafe}
 .matrix tr:target th{box-shadow:inset 4px 0 #0872eb}
 .matrix td,.matrix th{padding:11px 9px}
@@ -191,9 +211,21 @@ def _html_host(row, targets):
 
 
 def _html_overview(report, targets):
-    columns = [("possible", "PQ support")]
+    columns = []
+    if any(service["baseline"] for service in report["services"]):
+        columns.append(("tls_baseline", "TLS baseline"))
     if any(service["details"] for service in report["services"]):
-        columns.extend([("standard", "Default"), ("identity", "Identity"), ("p256", "P-256")])
+        columns.extend(
+            [
+                ("negotiated_protocol", "Protocol"),
+                ("auto_exchange", "Negotiated key exchange"),
+                ("identity", "Server identity"),
+                ("pq_result", "PQ result"),
+                ("pq_trials", "PQ tests passed"),
+                ("p256_exchange", "P-256 exchange"),
+                ("p256_keys", "P-256 keys"),
+            ]
+        )
     headers = ["No.", "Host", "Service", "IP address", "Family:Port", "Status"]
     headers.extend(name for _, name in columns)
     headers.append("Next step")
@@ -211,7 +243,10 @@ def _html_overview(report, targets):
             f"<code>{_html(row['family_port'])}</code>",
             _badge(STATUS_TONE[row["status"]], row["status"]),
         ]
-        cells.extend(_badge(row[key + "_tone"], row[key]) for key, _ in columns)
+        cells.extend(
+            _badge(row[key + "_tone"], row[key]) if key + "_tone" in row else _html(row[key])
+            for key, _ in columns
+        )
         cells.append(_html(row["action"]))
         for name, cell in zip(headers[1:], cells):
             yield f'<td data-heading="{name}">{cell}</td>'
@@ -261,7 +296,7 @@ def write_admin_html(path, report):
         "style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">",
         f"<title>{title}</title><style>{_REPORT_CSS}</style></head><body>",
         '<header><div><div class="meta">',
-        f"<span>check_tls_local · {_html(report['version'])}</span>",
+        f"<span>check_tls_local · {_html(_version(report))}</span>",
         '<span class="demo">SAMPLE DATA · No live scan</span>' if report["demo"] else "",
         f"<span>{stamp}</span></div><h1>{title}</h1>",
         f"<p>{_html(report['policy'])}</p></div></header>",
@@ -278,7 +313,7 @@ def write_admin_html(path, report):
     if tables:
         out.append('<nav aria-label="Jump to a detail table">')
         for j, table in enumerate(tables, 1):
-            out.append(f'<a href="#table-{j}">{_html(table["title"])}</a>')
+            out.append(f'<a href="#table-{j}">{_html(table["title"])} ({len(table["rows"])})</a>')
         out.append("</nav>")
     out.extend(_html_overview(report, targets))
     summary = _pq_summary(report)

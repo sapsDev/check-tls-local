@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from . import SCRIPT_VERSION
+
+
+def _version(report):
+    source = report["version"]
+    return SCRIPT_VERSION if source == SCRIPT_VERSION else f"{SCRIPT_VERSION} · saved scan {source}"
+
+
 # Plain text and HTML share the same legend, including counts by endpoint.
 _STATUS_HELP = {
     "ACTION": "Investigate a confirmed finding.",
@@ -36,27 +44,59 @@ def _legend(report):
         )
     if any(i["code"] == "MIXED" for s in services for i in s["issues"]):
         yield "Mixed results", "Compare all addresses for the same service."
-    if any(s["details"] for s in services):
-        explanation = "Yes means a post-quantum key exchange succeeded."
-        if any(e["possible"] == "Offered" for e in rows):
-            explanation += " Offered means the server advertised it."
-        if any(e["possible"] == "Unproven" for e in rows):
-            explanation += " Unproven means no PQ handshake succeeded in these tests."
-        yield "PQ support", explanation
-        yield (
-            "Default / Identity",
-            "Key exchange chosen automatically and server verification on that connection.",
-        )
-        meaning = "Elliptic curve flagged for review."
-        if any("CA" in e["p256"] for e in rows):
-            meaning += " CA means certificate authority."
-        if any("Option" in e["p256"] for e in rows):
-            meaning += " Option means a separate test confirmed support."
-        yield "P-256", meaning
     if any(s["baseline"] for s in services):
         yield (
-            "Grade / Left",
-            "testssl.sh grade and days to expiry apply to a hostname and port. A dash means no result.",
+            "TLS baseline",
+            "Network, certificate, expiry threshold and optional grading per hostname and port. Status also covers PQ and P-256 when tested.",
+        )
+    if any(s["details"] for s in services):
+        yield (
+            "Negotiated key exchange",
+            (
+                "Algorithm agreed by the test client and server without forcing a group. "
+                "Protocol and server identity describe that same connection."
+            ),
+        )
+        yield (
+            "PQ result",
+            (
+                "Post-quantum exchange. Automatic = used on that connection. Test only = worked separately. "
+                "None worked = every tested group failed."
+            ),
+        )
+        yield (
+            "PQ tests passed",
+            (
+                "Successful single-group tests / attempts. The automatic connection is excluded. "
+                "A dash means no separate attempt."
+            ),
+        )
+        if any(r["pq_result"] in ("Failed (40)", "Failed (70)") for r in rows):
+            yield (
+                "PQ failures",
+                "40 = handshake failed. 70 = TLS version rejected. Both describe the tested connections only.",
+            )
+        cases = {
+            "Inconclusive": "Incomplete evidence, for example a timeout.",
+            "Not tested": "No PQ group test ran. Check the client and connectivity.",
+            "Offer only": "SSH advertised a PQ group without a successful exchange.",
+            "No PQ offer": "The recorded SSH offer listed no recognized PQ group.",
+        }
+        for result, explanation in cases.items():
+            if any(r["pq_result"] == result for r in rows):
+                yield result, explanation
+        yield (
+            "P-256 exchange",
+            "Standalone P-256. TLS versions show successful separate tests. Automatic = used without forcing it. See p256 for hybrids.",
+        )
+        yield (
+            "P-256 keys",
+            "Where P-256 signing keys appeared. CA = certificate authority. CA sent = sent by the server, outside the locally verified path.",
+        )
+    if any(s["baseline"] for s in services):
+        yield (
+            "Certificate lifetime",
+            "Days remaining at scan time for the hostname and port. See validity for dates and renewal warnings.",
         )
 
 
@@ -74,7 +114,19 @@ def _pq_summary(report):
         return ""
     passed = sum(bool(e["pq_policy_met"]) for e in checks)
     verified = sum(bool(e["pq_policy_verified"]) for e in checks if e["pq_policy_met"])
-    return f"{passed}/{len(checks)} endpoints met the PQ policy. Of those, {verified} also verified server identity."
+    ordinary = [e for e in checks if e["auto_exchange"] != "–"]
+    auto = sum(e["pq_result"] == "Automatic" for e in ordinary)
+    trials = sum(e["pq_tests_run"] for e in checks)
+    successes = sum(e["pq_tests_passed"] for e in checks)
+    parts = []
+    if ordinary:
+        parts.append(f"Automatic PQ exchange {auto}/{len(ordinary)}")
+    if trials:
+        parts.append(f"Single-group PQ tests passed {successes}/{trials}")
+    parts.append(f"PQ policy met on {passed}/{len(checks)} endpoints")
+    if passed:
+        parts.append(f"Server verified on {verified}/{passed} qualifying endpoints")
+    return " · ".join(parts)
 
 
 def _exit_summary(report):

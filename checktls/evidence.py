@@ -123,7 +123,7 @@ def _scan_findings(scan, args, note):
         rows.append(
             [
                 plain_text(f"{item.severity} {item.identifier}"),
-                plain_text(f"{item.text} {item.cve}"),
+                plain_text(f"{item.text} {item.cve} {item.cwe}"),
             ]
         )
     if max(len(summary), len(details)) > args.max_details:
@@ -262,7 +262,7 @@ def probe_rows(record):
         "ssh_hostkey": "P-256 host key",
         "ssh_kex": "P-256 exchange",
     }
-    yield "Default", record.get("default_probe")
+    yield "Automatic", record.get("default_probe")
     yield from record.get("forced_probes", {}).items()
     for key, probe in record.get("p256_probes", {}).items():
         yield labels.get(key, key), probe

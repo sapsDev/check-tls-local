@@ -113,6 +113,10 @@ def example_report(args):
         local_result = LocalResult(
             r["host"],
             r["port"],
+            cname="edge.example" if r["host"] == "web.example" else "-",
+            ping=not args.no_ping and r["host"] == "web.example",
+            common_name=r["host"],
+            sans=[r["host"], "www.example"] if r["host"] == "web.example" else [r["host"]],
             dns=True,
             tcp=True,
             verified=True,
@@ -122,12 +126,16 @@ def example_report(args):
             issuer="CN=Demo Issuer",
             tls_version="TLSv1.3",
             cipher="TLS_AES_256_GCM_SHA384",
+            not_before="2026-11-20",
             not_after="2027-02-18",
             days_left=64,
             revocation=RevocationResult(status="GOOD"),
         )
         baseline.append(
-            HostResult(local_result, TestsslResult("rating", grades=["A+"], worst_grade="A+"))
+            HostResult(
+                local_result,
+                TestsslResult("rating", grades=["A+"], worst_grade="A+", return_code=0),
+            )
         )
     return baseline, data, ["Synthetic data · no network connections"]
 

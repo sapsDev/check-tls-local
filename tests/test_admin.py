@@ -77,7 +77,7 @@ class Reports(unittest.TestCase):
         self.assertEqual((first["family_port"], second["family_port"]), ("IPv4:995", "IPv6:995"))
         self.assertEqual((first["possible"], second["possible"]), ("Yes", "Unproven"))
         self.assertEqual(
-            (first["action"], second["action"]), ("Check preferences", "Check PQ support")
+            (first["action"], second["action"]), ("Check preferences", "Check TLS groups")
         )
         self.assertNotEqual(first["pq_policy_met"], second["pq_policy_met"])
         self.assertFalse(s["pq_policy_met"])
@@ -267,7 +267,7 @@ class Reports(unittest.TestCase):
         self.a.tables = list(tables.TABLE_CATALOG)
         self.a.details = "all"
         rep = assessment.build_admin_report(self.baseline, self.r, self.a, [])
-        self.assertEqual(len(rep["tables"]), 9)
+        self.assertEqual(len(rep["tables"]), 14)
         for page in rep["tables"]:
             self.assertTrue(page["rows"])
             for row in page["rows"]:
@@ -276,7 +276,7 @@ class Reports(unittest.TestCase):
             f = Path(directory) / "test.html"
             html_report.write_admin_html(f, rep)
             src = f.read_text(encoding="utf-8")
-            self.assertEqual(src.count("<table "), 10)
+            self.assertEqual(src.count("<table "), 15)
             self.assertFalse(
                 set(re.findall('href="#([^"]+)"', src)) - set(re.findall('id="([^"]+)"', src))
             )
@@ -332,7 +332,7 @@ class Reports(unittest.TestCase):
         self.a.pqc = "off"
         self.a.details = "all"
         rep = assessment.build_admin_report(self.baseline, [], self.a, [])
-        self.assertEqual([v["id"] for v in rep["tables"]], ["tls"])
+        self.assertEqual([v["id"] for v in rep["tables"]], ["baseline", "names", "validity", "tls"])
         self.assertNotIn("PQ policy", rep["policy"])
 
     def test_unsupported_table_fails_before_scan(self):

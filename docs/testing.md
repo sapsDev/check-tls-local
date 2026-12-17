@@ -1,12 +1,12 @@
 # Testing and release checks
 
-## What was tested for 2.7.0
+## What was tested for 2.8.1
 
-On Linux x86-64, 82 tests passed without skips on each of CPython 3.9.25, 3.10.22, 3.11.18, 3.12.16, 3.13.5, 3.14.11 and 3.15.3. Each run included the optional cryptography library. The single-file demo and report replay also ran with Python site packages disabled.
+On Linux x86-64, 99 tests passed without skips on each of CPython 3.9.25, 3.10.22, 3.11.18, 3.12.16, 3.13.5, 3.14.11 and 3.15.3. Each run included the optional cryptography library. The single-file demo and report replay also ran with Python site packages disabled.
 
 The tests start short-lived TLS and SSH listeners on 127.0.0.1 with temporary keys. One test runs two TLS listeners with different algorithm choices and one SSH server simultaneously. Another checks the certificate dates and identity of a direct TLS service on a custom mail port. No production endpoints or mail accounts are involved.
 
-The tests cover report escaping, IPv6 display, missing tools, incorrect SSH host keys, timeouts, invalid arguments and output file handling. The release checks additionally reopened synthetic 2.6.0 and 2.6.1 reports with all nine detail tables on each interpreter.
+The tests cover report escaping, IPv6 display, missing tools, incorrect SSH host keys, timeouts, invalid arguments and output file handling. The release checks additionally reopened synthetic 2.6.0, 2.6.1, 2.7.0 and 2.8.0 reports with all fourteen detail table selections on each interpreter. The baseline tests cover skipped checks, trust failures, ping settings in older reports, expiry thresholds, grading failures and mixed TLS and SSH services. The same hostname and port share a baseline even when several IP addresses respond.
 
 | Target | Evidence and remaining work |
 |---|---|

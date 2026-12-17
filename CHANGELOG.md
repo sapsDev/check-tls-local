@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.8.1 · December 17, 2026
+
+- Restore the general TLS result in the terminal and HTML overview. Show one baseline per hostname and port alongside the per-address handshake results.
+- Add `baseline` and `names` tables. Show DNS, TCP, optional ping, CNAME, certificate trust and dates, revocation, grading, addresses and certificate names.
+- Distinguish skipped checks from failures. Include recorded failure reasons, warnings, grades and the testssl.sh exit code. Record whether ping was enabled for future offline review.
+- Reopen 2.8.0 and earlier supported JSON reports without contacting servers or changing the original verdict. The network checks, thresholds and grading defaults are unchanged.
+
+## 2.8.0 · December 17, 2026
+
+- Show the negotiated key exchange, protocol and server identity together. Separate automatic PQ negotiation from single-group trials and report the number that passed. Show a shared TLS alert only when every directed test returned that alert.
+- Add TLS and SSH group comparison tables and a certificate validity table. Split standalone P-256 exchange, signing keys and hybrid tests. Include host and service in detail rows and list the tables with row counts.
+- Allow terminal widths up to 320 characters. Retain text labels and high-contrast status markers. Use the same data and field names in HTML.
+- Reopen saved reports from 2.6.0 through 2.7.0 with the new layout. Keep the original scan date, results, policy and exit status. The scanner makes the same connection attempts as 2.7.0.
+
 ## 2.7.0 · December 16, 2026
 
 - Fix startup on Python 3.9–3.11. Separate platform handling, checks, policy and output into importable modules. Keep the source launcher and provide a standalone Python application archive.
