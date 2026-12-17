@@ -18,6 +18,8 @@ from .runtime import plain_text, save_private_report
 from .tables import detail_tables
 from .terminal import print_security_report
 
+REPLAY_VERSIONS = ("2.6.0", "2.6.1", "2.7.0", "2.8.0", SCRIPT_VERSION)
+
 
 def show_saved_report(args, parser):
     """Redisplay a saved snapshot. Never execute a saved tool path, contact a host or regrade."""
@@ -40,12 +42,15 @@ def show_saved_report(args, parser):
     try:
         data = json.loads(Path(args.from_json).expanduser().read_text(encoding="utf-8-sig"))
         report = data["admin"]
-        if report["version"] not in ("2.6.0", "2.6.1", "2.7.0", SCRIPT_VERSION) or report[
-            "exit_code"
-        ] not in (0, 1):
+        if report["version"] not in REPLAY_VERSIONS or report["exit_code"] not in (0, 1):
             raise ValueError("invalid version or exit code")
         args.pqc_policy = data["pqc"]["policy"]
         args.strict = report["strict"]
+        scanner = data.get("scanner", {})
+        args.tls_scan = scanner.get("mode")
+        # Older scans conflated a disabled ping and an unsuccessful attempt.
+        ping_enabled = scanner.get("ping_enabled")
+        args.no_ping = None if ping_enabled is None else not ping_enabled
         records = data["pqc"]["results"]
         originals = data["results"]
         legacy = report["version"] == "2.6.0"
@@ -62,6 +67,14 @@ def show_saved_report(args, parser):
                     local=SimpleNamespace(
                         host=local_result["host"],
                         port=local_result["port"],
+                        cname=local_result.get("cname", "-"),
+                        ping=local_result.get("ping"),
+                        dns=local_result.get("dns"),
+                        tcp=local_result.get("tcp"),
+                        verified=local_result.get("verified"),
+                        common_name=local_result.get("common_name", "-"),
+                        sans=local_result.get("sans", []),
+                        errors=local_result.get("errors", []),
                         tls_version=local_result["tls_version"],
                         not_after=local_result["not_after"],
                         not_before=local_result.get("not_before", "–"),
@@ -72,7 +85,16 @@ def show_saved_report(args, parser):
                         addresses=local_result.get("addresses", []),
                         http_detected=local_result.get("http_detected"),
                     ),
-                    testssl=SimpleNamespace(worst_severity=scan["worst_severity"])
+                    passed=item.get("passed"),
+                    failures=item.get("failures", []),
+                    warnings=item.get("warnings", []),
+                    testssl=SimpleNamespace(
+                        worst_severity=scan["worst_severity"],
+                        scan_error=scan.get("scan_error"),
+                        mode=scan.get("mode", "Unknown"),
+                        return_code=scan.get("return_code"),
+                        grades=scan.get("grades", []),
+                    )
                     if scan
                     else None,
                 )
@@ -90,7 +112,7 @@ def show_saved_report(args, parser):
                 )
         if args.sort == "attention":
             report["services"].sort(key=lambda s: STATUS_ORDER.index(s["status"]))
-        report["endpoints"] = endpoint_rows(report["services"], records)
+        report["endpoints"] = endpoint_rows(report["services"], records, local)
         report["tables"] = detail_tables(report["services"], local, records, args)
         report["policy"] = "Saved run · " + report["policy"]
         report["original_results"] = originals
@@ -100,8 +122,8 @@ def show_saved_report(args, parser):
         return 0 if report["demo"] else int(report["exit_code"])
     except (KeyError, AttributeError, TypeError, IndexError, ValueError, RecursionError) as exc:
         parser.error(
-            "Expected a complete JSON report from version 2.6.0, 2.6.1, 2.7.0 or "
-            + SCRIPT_VERSION
+            "Expected a complete JSON report from versions "
+            + ", ".join(REPLAY_VERSIONS)
             + " · "
             + plain_text(exc)[:140]
         )
@@ -136,6 +158,7 @@ def finish_reports(results, pq_results, args, clients, capabilities, testssl_eng
                 ),
                 "testssl_update_policy": args.testssl_update,
                 "mode": args.tls_scan,
+                "ping_enabled": not args.no_ping if results else None,
                 "min_grade": args.min_grade,
                 "fail_severity": args.fail_severity,
                 "fail_on_scan_warning": args.fail_on_scan_warning,

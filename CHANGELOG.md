@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.1 · December 17, 2026
+
+- Restore the general TLS result in the terminal and HTML overview. Show one baseline per hostname and port alongside the per-address handshake results.
+- Add `baseline` and `names` tables. Show DNS, TCP, optional ping, CNAME, certificate trust and dates, revocation, grading, addresses and certificate names.
+- Distinguish skipped checks from failures. Include recorded failure reasons, warnings, grades and the testssl.sh exit code. Record whether ping was enabled for future offline review.
+- Reopen 2.8.0 and earlier supported JSON reports without contacting servers or changing the original verdict. The network checks, thresholds and grading defaults are unchanged.
+
 ## 2.8.0 · December 17, 2026
 
 - Show the negotiated key exchange, protocol and server identity together. Separate automatic PQ negotiation from single-group trials and report the number that passed. Show a shared TLS alert only when every directed test returned that alert.

@@ -161,7 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LIST",
         action="append",
         default=[],
-        help="Show detail tables in the given order, such as pq,groups,p256,cert. Repeat as needed. Selected tables include all services by default.",
+        help="Show detail tables in the given order, such as baseline,pq,groups,p256,cert. Repeat as needed. Selected tables include all services by default.",
     )
     group.add_argument(
         "--sort",
@@ -182,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument(
         "--from-json",
         metavar="FILE",
-        help=f"Review 2.6.x, 2.7.0 or {SCRIPT_VERSION} reports offline",
+        help=f"Review 2.6.x, 2.7.0, 2.8.0 or {SCRIPT_VERSION} reports offline",
     )
     group.add_argument(
         "--html", metavar="FILE", help="Save a local HTML report with no external resources"

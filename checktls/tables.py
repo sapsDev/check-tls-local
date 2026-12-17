@@ -17,6 +17,33 @@ GROUP_HELP = (
     "See Verified PQ groups for trust checks."
 )
 TABLE_CATALOG = {
+    "baseline": (
+        "Network and TLS checks",
+        "One result per hostname and port. DNS shows local name resolution. A dash under CNAME means no alias recorded. "
+        "Ping is advisory. Unknown can mean an older report lacks the ping setting. "
+        "Trust + name checks the certificate chain and hostname with Python. See findings for failures.",
+        SERVICE
+        + [
+            "CNAME",
+            "Ping",
+            "DNS",
+            "TCP",
+            "Trust + name",
+            "Date check",
+            "Expires (UTC)",
+            "Days left",
+            "Revocation",
+            "TLS grade",
+            "Worst finding",
+            "TLS baseline",
+        ],
+    ),
+    "names": (
+        "DNS and certificate names",
+        "Resolved addresses come from the local resolver. The certificate columns list the common name and recorded DNS subject alternative names. "
+        "See Trust + name for the verification result.",
+        SERVICE + ["Resolved IP addresses", "Common name", "DNS names in certificate"],
+    ),
     "pq": (
         "Post-quantum key exchange",
         "The first connection uses the test client’s normal group list. Trials request one PQ group at a time. "
@@ -94,11 +121,21 @@ TABLE_CATALOG = {
     "tls": (
         "Web and TLS",
         "These hostname checks use Python’s TLS client. OpenSSL may negotiate a different connection. See validity for certificate dates.",
-        SERVICE + ["Python TLS", "Cipher suite", "HTTP check", "TLS grade", "Worst finding"],
+        SERVICE
+        + [
+            "Python TLS",
+            "Cipher suite",
+            "HTTP check",
+            "TLS grade",
+            "Worst finding",
+            "Scan mode",
+            "All grades",
+            "testssl.sh exit",
+        ],
     ),
     "findings": (
         "Errors and notes",
-        "Full diagnostics are available in the raw data.",
+        "Baseline failures and warnings apply to the hostname and port. Address-specific errors include an IP. Use --raw-details for full diagnostics.",
         ADDRESS + ["Source", "Message"],
     ),
     "probes": (
@@ -211,6 +248,8 @@ def _probe_cells(record):
 
 
 def _validity_cells(local, baseline, issues):
+    if local.dns is False or local.tcp is False:
+        return "–", "–", "–", "Skipped", "Skipped", "Skipped", "–"
     flags = {i["code"] for i in issues}
     days = local.days_left
     check = "Unknown"
@@ -240,6 +279,71 @@ def _validity_cells(local, baseline, issues):
         baseline.get("Revocation", "Unknown"),
         local.issuer or "–",
     )
+
+
+def baseline_result(result):
+    """Use the recorded outcome, including its original warning thresholds."""
+    if result is None:
+        return "–", "muted"
+    if result.passed is None:
+        return "Unknown", "unknown"
+    return ("Passed", "good") if result.passed else ("Failed", "bad")
+
+
+def _check(value):
+    return {True: "Passed", False: "Failed", None: "Unknown"}[value]
+
+
+def _network_cells(local, no_ping):
+    if no_ping:
+        ping = "Off"
+    elif local.ping:
+        ping = "Reply"
+    elif no_ping is None or local.ping is None:
+        ping = "Unknown"
+    else:
+        ping = "No reply"
+    tcp = "Skipped" if local.dns is False else _check(local.tcp)
+    trust = "Unknown"
+    if local.dns is False or local.tcp is False:
+        trust = "Skipped"
+    elif local.verified:
+        trust = "Verified"
+    elif any("certificate verification failed" in e for e in local.errors):
+        trust = "Failed"
+    return local.cname, ping, _check(local.dns), tcp, trust
+
+
+def _grading_cells(scan, grade, mode):
+    if scan is None:
+        status = {"off": "Off", "rating": "Skipped", "full": "Skipped"}.get(mode, "Unknown")
+        return status, "–", mode or "Unknown", "–", "–"
+    return (
+        "Error" if scan.scan_error else grade,
+        "None reported"
+        if scan.worst_severity == "-" and not scan.scan_error
+        else scan.worst_severity,
+        scan.mode,
+        ", ".join(scan.grades) or "–",
+        scan.return_code if scan.return_code is not None else "–",
+    )
+
+
+def _baseline_messages(base, fields):
+    """Include saved thresholds even when the scan stopped at DNS or TCP."""
+    seen = set()
+    for source, items in (("Baseline failure", base.failures), ("Baseline warning", base.warnings)):
+        for message in items:
+            text = plain_text(message)
+            if text not in seen:
+                yield source, text
+                seen.add(text)
+    for label, value in fields:
+        if label in ("Diagnostic", "Note", "More findings"):
+            if plain_text(value) not in seen:
+                yield label, value
+        elif label.split()[0] in KNOWN_SEVERITIES:
+            yield label, value
 
 
 def _signature_test(record, fields):
@@ -286,7 +390,32 @@ def detail_tables(services, results, pq_results, args):
             actions.setdefault(item, []).append(str(num))
         if base:
             b = dict(service["baseline"])
-            append("validity", num, *target, *_validity_cells(base.local, b, service["issues"]))
+            loc = base.local
+            validity = _validity_cells(loc, b, service["issues"])
+            grading = _grading_cells(base.testssl, service["grade"], args.tls_scan)
+            network = _network_cells(loc, args.no_ping)
+            _, expires, days, date_check, _, revocation, _ = validity
+            append(
+                "baseline",
+                num,
+                *target,
+                *network,
+                date_check,
+                expires,
+                days,
+                revocation,
+                *grading[:2],
+                baseline_result(base)[0],
+            )
+            append(
+                "names",
+                num,
+                *target,
+                ", ".join(loc.addresses) or "–",
+                loc.common_name,
+                ", ".join(loc.sans) or "–",
+            )
+            append("validity", num, *target, *validity)
             append(
                 "tls",
                 num,
@@ -294,12 +423,10 @@ def detail_tables(services, results, pq_results, args):
                 base.local.tls_version,
                 base.local.cipher,
                 b.get("Web service", "–"),
-                service["grade"],
-                base.testssl.worst_severity if base.testssl else "–",
+                *grading,
             )
-            for k, v in service["baseline"]:
-                if k in ("Diagnostic", "Note", "More findings") or k.split()[0] in KNOWN_SEVERITIES:
-                    append("findings", num, "Host", *target, k, v)
+            for source, message in _baseline_messages(base, service["baseline"]):
+                append("findings", num, "Host", *target, source, message)
         for d in service["details"]:
             ip = d["address"]
             who = [num, ip, *target]

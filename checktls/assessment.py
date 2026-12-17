@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from . import SCRIPT_VERSION
 from .evidence import add_issue, assess_address, baseline_report
 from .exchange import exchange_view, p256_overview
-from .tables import detail_tables
+from .tables import baseline_result, detail_tables
 
 
 def report_endpoint(key):
@@ -72,7 +72,7 @@ def issue_verdict(issues):
     return TONE_STATUS[top["tone"]], action
 
 
-def endpoint_rows(services, records):
+def endpoint_rows(services, records, results):
     """Project the saved evidence into one row per address without contacting DNS.
 
     Baseline checks belong to a (host, port) pair. Only probe observations
@@ -81,8 +81,11 @@ def endpoint_rows(services, records):
     import ipaddress
 
     index = {(r["protocol"], r["host"], r["port"], r["address"]): r for r in records}
+    baseline = {("TLS", r.local.host, r.local.port): r for r in results}
     rows = []
     for number, service in enumerate(services, 1):
+        key = service["protocol"], service["host"], service["port"]
+        outcome, tone = baseline_result(baseline.get(key))
         details = service["details"]
         items = [(d["address"], d) for d in details]
         if not items:
@@ -108,6 +111,8 @@ def endpoint_rows(services, records):
             }
             row.update(
                 number=number,
+                tls_baseline=outcome,
+                tls_baseline_tone=tone,
                 address=address,
                 address_scope=scope,
                 family_port=family + ":" + str(service["port"]),
@@ -302,7 +307,7 @@ def build_admin_report(results, pq_results, args, clients):
     return dict(
         version=SCRIPT_VERSION,
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        endpoints=endpoint_rows(services, pq_results),
+        endpoints=endpoint_rows(services, pq_results, results),
         tables=detail_tables(services, results, pq_results, args),
         demo=args.demo,
         policy=policy,

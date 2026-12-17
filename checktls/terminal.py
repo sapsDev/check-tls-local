@@ -175,6 +175,7 @@ class _Terminal:
                 name = values[1][2:]
                 values[1] = (name, STATUS_TONE.get(name, "info"))
             elif table["id"] in (
+                "baseline",
                 "groups",
                 "ssh-groups",
                 "p256",
@@ -197,9 +198,17 @@ class _Terminal:
             and value in ("Extra test", "Passed", "Auto", "Yes", "Verified path")
         ):
             return (value, "warn" if index < 7 else "bad")
-        if value in ("Passed", "Auto", "Automatic", "Verified", "Connected", "Valid"):
+        if value in ("Reply", "Passed", "Auto", "Automatic", "Verified", "Connected", "Valid"):
             return (value, "good")
-        if value in ("Expired", "Revoked", "Renew now", "Replace now", "Failed", "Not yet valid"):
+        if value in (
+            "Error",
+            "Expired",
+            "Revoked",
+            "Renew now",
+            "Replace now",
+            "Failed",
+            "Not yet valid",
+        ):
             return (value, "bad")
         if value.startswith(("Alert ", "Failed (")) or value in (
             "Check schedule",
@@ -207,7 +216,15 @@ class _Terminal:
             "Test only",
         ):
             return (value, "warn")
-        if value in ("Unknown", "Inconclusive", "Timeout", "Not tested", "Offered", "Unavailable"):
+        if value in (
+            "No reply",
+            "Unknown",
+            "Inconclusive",
+            "Timeout",
+            "Not tested",
+            "Offered",
+            "Unavailable",
+        ):
             return (value, "unknown")
         return value
 
@@ -247,6 +264,8 @@ def _overview_layout(rows, width, pq, baseline):
     address = [field("address", "IP address", 39), field("family_port", "Family:Port")]
     verdict = [field("status", "Status")]
     groups = []
+    if baseline:
+        groups.append([field("tls_baseline", "TLS baseline")])
     if pq:
         groups += [
             [
@@ -276,6 +295,8 @@ def _overview_layout(rows, width, pq, baseline):
         return [cols], 1
     compact = []
     for key, title, size in cols:
+        if key == "family_port":
+            title = "Family / Port"
         longest_word = max(map(len, title.split()))
         if key == "auto_exchange":
             longest_word = len("key exchange")
@@ -290,6 +311,7 @@ def _overview_layout(rows, width, pq, baseline):
                 "pq_trials",
                 "auto_exchange",
                 "identity",
+                "tls_baseline",
                 "p256_exchange",
                 "p256_keys",
                 "life",

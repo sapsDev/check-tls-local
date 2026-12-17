@@ -44,6 +44,11 @@ def _legend(report):
         )
     if any(i["code"] == "MIXED" for s in services for i in s["issues"]):
         yield "Mixed results", "Compare all addresses for the same service."
+    if any(s["baseline"] for s in services):
+        yield (
+            "TLS baseline",
+            "Network, certificate, expiry threshold and optional grading per hostname and port. Status also covers PQ and P-256 when tested.",
+        )
     if any(s["details"] for s in services):
         yield (
             "Negotiated key exchange",

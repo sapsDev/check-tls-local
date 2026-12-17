@@ -212,6 +212,8 @@ def _html_host(row, targets):
 
 def _html_overview(report, targets):
     columns = []
+    if any(service["baseline"] for service in report["services"]):
+        columns.append(("tls_baseline", "TLS baseline"))
     if any(service["details"] for service in report["services"]):
         columns.extend(
             [

@@ -238,7 +238,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     services = parse_services(args, parser)
     if args.list_tables:
-        print("DETAIL TABLES · Select with --tables pq,groups,p256,cert or --tables all")
+        print("DETAIL TABLES · Select with --tables baseline,pq,groups,p256,cert or --tables all")
         for key, (label, explanation, _) in TABLE_CATALOG.items():
             print(f"  {key:10}  {label} · {explanation}")
         return 0
