@@ -1,45 +1,35 @@
 SAMPLE DATA · No servers contacted
-SERVICE CHECK 2.6.1 | 2026-12-16T22:07:08+00:00
-5 services · 5 endpoints
-PQ policy per tested address · ML-KEM required · simulated exit code
+SERVICE CHECK 2.7.0 · 2026-12-17T01:48:12+00:00
+5 services · 5 endpoints · PQ policy per tested address · ML-KEM · required · simulated exit code
 
-LEGEND
-  X ACTION   Address a finding
-  ! PLAN     Schedule a review or change
-  ? UNKNOWN  Key evidence is missing
-  + OK       No action needed for these checks
-No. links each service to its details. Multiple addresses share the same service number.
-Service = configured or detected type. A TLS handshake alone cannot verify application behavior.
-PQ support = can a compatible client complete a post-quantum key exchange?
-Yes = handshake confirmed. Offered = advertised only. Unproven = no successful PQ exchange in these tests.
-This policy requires ML-KEM for post-quantum key exchange.
-Default = key exchange chosen by the test client. Identity = did that connection verify the server?
-P-256 = elliptic curve flagged for review. CA = certificate authority. Option = confirmed in a separate test.
-Results apply only to the algorithms tested. A post-quantum key exchange can use a classical server signature.
-The SSH test ignores personal configuration. Use --pqc-known-hosts to verify server identity.
-Grade = testssl.sh rating. Left = days until certificate expiration. Both apply to the hostname and port.
-
-ENDPOINT SUMMARY
-X 1 ACTION   ? 1 UNKNOWN   ! 2 PLAN   + 1 OK
+LEGEND · ENDPOINT COUNTS
+X ACTION   1  Investigate a confirmed finding.
+? UNKNOWN  1  Resolve missing or inconclusive checks.
+! PLAN     2  Schedule a review or change.
++ OK       1  No action needed for these checks.
+PQ support · Yes means a post-quantum key exchange succeeded. Unproven means no PQ handshake succeeded in these tests.
+Default / Identity · Key exchange chosen automatically and server verification on that connection.
+P-256 · Elliptic curve flagged for review. CA means certificate authority.
+Grade / Left · testssl.sh grade and days to expiry apply to a hostname and port. A dash means no result.
 
 1 OVERVIEW
 No.  Host             Service  IP address    Family:Port  Status     PQ support  Default      Identity    P-256        Grade  Left  Next step
-───  ───────────────  ───────  ────────────  ───────────  ─────────  ──────────  ───────────  ──────────  ───────────  ─────  ────  ─────────────────────
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 1    web.example      HTTPS    192.0.2.10    IPv4:443     X ACTION   + Yes       + PQ         + Verified  X CA+Server  A+     64d   Replace key and chain
 2    web.example      POP3S    192.0.2.10    IPv4:995     ! PLAN     + Yes       ! Classical  + Verified  i None seen  A+     64d   Check preferences
 3    web.example      SSH      192.0.2.10    IPv4:22      + OK       + Yes       + PQ         + Verified  i None seen  –      –     No action needed
 4    archive.example  HTTPS    192.0.2.12    IPv4:443     ! PLAN     ! Unproven  ! Classical  + Verified  i None seen  A+     64d   Check PQ support
 5    vpn.example      SSH      2001:db8::14  IPv6:22      ? UNKNOWN  ? Unknown   ? Unknown    ? Unknown   ? Unknown    –      –     Check network path
-3/5 address checks met the PQ policy. Of those, 3 verified the server identity.
+3/5 endpoints met the PQ policy. Of those, 3 also verified server identity.
 Exit code 1 · PQ policy unconfirmed on one or more addresses.
-Only required checks affect the exit code. Use --strict to include every status.
+Use --strict to fail on any service status other than OK.
 
 2 NEXT STEPS · --tables actions
 Which action takes priority?
 No.  Priority   Finding                             Next step
 ───  ─────────  ──────────────────────────────────  ────────────────────────────────────────────────────────────────────────────────────────
 1    X ACTION   P-256 CA key in the verified path   Check the chain with your certificate authority. Plan a chain with no P-256 issuer keys.
-1    X ACTION   Server uses a P-256 key             Generate a new server key such as P-384, then reissue and deploy the certificate.
+1    X ACTION   Server uses a P-256 key             Plan a new server key, reissue the certificate, and check client compatibility.
 5    ? UNKNOWN  Connection timed out                Check the network path and retry with a longer --pqc-timeout.
 2    ! PLAN     PQ available, classical by default  Check group preferences on both ends. Aim for X25519MLKEM768.
 4    ! PLAN     No PQ exchange confirmed            Check TLS 1.3 and the X25519MLKEM768 group on the TLS endpoint.
@@ -125,6 +115,7 @@ No.  IP address    Test            Outcome             Negotiated             Id
 
 SCOPE
 Synthetic data · no network connections
-Chrome may build a different path. Its planned March 15, 2027 change covers P-256 CA keys in chains to the Chrome Root Store. Locally trusted private roots are
-outside that change.
-SSH uses -F /dev/null to ignore personal configuration. These checks send no login credentials and may appear in server logs.
+A post-quantum key exchange can still use a classical signature to verify the server.
+Chrome can build a different certificate path. Its planned March 15, 2027 change covers P-256 CA keys in chains to the Chrome Root Store. Private roots trusted
+only locally are outside this change.
+SSH ignores personal configuration and sends no login credentials. Servers may log these checks.

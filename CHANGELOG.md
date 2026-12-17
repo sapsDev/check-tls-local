@@ -1,4 +1,13 @@
-# Release history
+# Changelog
+
+## 2.7.0 · December 16, 2026
+
+- Fix startup on Python 3.9–3.11. Separate platform handling, checks, policy and output into importable modules. Keep the source launcher and provide a standalone Python application archive.
+- Make testssl.sh grading optional by default. Add `--tls-scan rating` to existing Unix jobs that depend on a grade. Native Windows uses the core checks. Grading there requires a Unix environment such as WSL.
+- Handle Windows executable paths, Unicode output, platform-specific ping arguments, Solaris file locking and empty SSH configuration files. Use the local resolver’s address order for `--one-address`.
+- Keep the legend short and link HTML detail rows to the corresponding IP address. Preserve offline review for 2.6.0 and 2.6.1.
+- Skip issuer requests when baseline TLS verification fails. Report the resulting uncertainty.
+- Add portability tests, a reproducible build, a GitHub Actions workflow and the MIT license.
 
 ## 2.6.1 · December 16, 2026
 
