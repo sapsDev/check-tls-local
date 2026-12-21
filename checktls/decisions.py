@@ -236,6 +236,13 @@ def _pq_action(record, info):
 def action_advice(issue, record, info):
     """Name the control point and what to check after a change, including on replay."""
     code = issue["code"]
+    if code.startswith("H2_"):
+        verify = {
+            "H2_FORBIDDEN": "Neither ALPN offer should select h2. Confirm HTTP/2 = No.",
+            "H2_HEAD": "Look for an HTTP/2 status code in alpn.",
+            "H2_UNKNOWN": "Repeat the check. Inspect both offers in alpn.",
+        }.get(code, "Confirm HTTP/2 = Yes and server SETTINGS in alpn.")
+        return issue["action"], verify
     if code == "NO_PQ" and record:
         return _pq_action(record, info)
     if code == "DEFAULT_CLASSIC":

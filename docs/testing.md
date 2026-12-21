@@ -1,16 +1,18 @@
 # Testing and release checks
 
-## Test scope for 2.9.0
+## Test scope for 2.10.0
 
-All 126 tests passed on Linux x86-64 with CPython 3.9.25, 3.10.22, 3.11.18, 3.12.16, 3.13.5, 3.14.11 and 3.15.3. The tests cover executable selection, missing capabilities, protocol-specific checks and stopping before network access with `--require-ready`.
+All 147 tests passed on Linux x86-64 with CPython 3.9.25, 3.10.22, 3.11.18, 3.12.16, 3.13.5, 3.14.11 and 3.15.3. This run included the optional `h2` and `cryptography` packages. The Python 3.12 run without site packages passed 143 tests and skipped four.
 
 The suite uses short-lived TLS and SSH listeners on 127.0.0.1 with temporary keys. It tests automatic and restricted TLS handshakes, trust paths, separate services on one host and SSH host key verification. No production endpoints or mail accounts are involved.
+
+The HTTPS fixtures exercise both ALPN offers, a peer that omits ALPN, HTTP/1.1 fallback, a server that selects `h2` and sends HTTP/1.1, and a valid HTTP/2 response with status 403. Run with and without `h2` to cover both the optional request and the built-in SETTINGS check. Offline tests simulate different policies and outcomes across IPv4 and IPv6 addresses.
 
 Report checks cover IPv6 display, TLS alerts, skipped measurements, identity, expiry and grading. When reviewing a release, compare the automatic result with individual attempts. Confirm that **Both work** requires one verified connection meeting both goals. Reopen older reports to check that their recorded decisions and exit codes survive.
 
 | Target | Evidence and remaining work |
 |---|---|
-| Linux | Full suite run natively on seven Python versions. Replayed 2.6.0 through 2.8.1 fixtures and checked the single-file release. |
+| Linux | Full suite run natively on seven Python versions. Checked the single-file release, HTML and JSON output, and replay of 2.9.0 and 2.10.0 reports. |
 | macOS | Homebrew discovery and platform options covered in code. Run the native GitHub Actions job and verify the installed clients. |
 | Windows | Path quoting, client discovery and console behavior tested with simulated settings. Native PowerShell and client runs are pending. |
 | Solaris 11.4 | Ping arguments and the file-lock fallback tested in isolation. Native execution on the target system is pending. |
@@ -43,7 +45,7 @@ uname -a
 python3 -c 'import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION)'
 work=$(mktemp -d) || exit 1
 python3 check_tls_local.py --demo --json "$work/demo.json" --details none
-python3 check_tls_local.py --from-json "$work/demo.json" --tables routes,layers,alerts,pq,cert,ssh --html "$work/demo.html"
+python3 check_tls_local.py --from-json "$work/demo.json" --tables routes,layers,alpn,alerts,pq,cert,ssh --html "$work/demo.html"
 ```
 
 Check that all three service types are present in the overview, that the detail tables use the same numbers and that the terminal contains plain text. If an algorithm is missing, compare the selected programs in `--check-tools` with the local installation. A missing client capability cannot establish server behavior.

@@ -88,6 +88,7 @@ class LocalResult:
     tls_version: str = "-"
     cipher: str = "-"
     http_detected: bool | None = None
+    web: dict[str, list[dict]] = field(default_factory=dict)
     revocation: RevocationResult = field(default_factory=RevocationResult)
     errors: list[str] = field(default_factory=list)
 

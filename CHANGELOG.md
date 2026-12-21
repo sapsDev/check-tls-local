@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.10.0 · December 21, 2026
+
+- Show the first ALPN selection and confirmed HTTP/2 support separately for each HTTPS address and port. The new `alpn` detail table (alias `http2`) shows each offer, selection, initial SETTINGS check and HTTP response in terminal, HTML and offline JSON review.
+- Check Python's ALPN support with `--check-tools --services https`. The built-in HTTP/2 check needs no extra packages. Install `h2` for an additional `HEAD /` request on the same connection.
+- Keep HTTP/2 support informational by default. Use `--require-http2` to enforce support or `--forbid-http2` to check that HTTP/2 is disabled. Both policies fail on inconclusive evidence.
+
 ## 2.9.0 · December 17, 2026
 
 - Show **Works** and **Auto** for PQ exchange and TLS without P-256. A positive answer requires verified identity on the same connection. Compare both goals together in `routes`, follow the automatic connection in `layers` and look up TLS failures in `alerts`. The 17 detail tables include next steps and verification advice by service in `actions`.

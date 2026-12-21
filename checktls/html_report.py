@@ -13,6 +13,7 @@ from .legend import (
     _version,
 )
 from .runtime import plain_text, save_private_report
+from .web import web_tone
 
 _REPORT_CSS = """
 *{box-sizing:border-box}
@@ -54,18 +55,16 @@ table{margin:12px 0;width:100%;border-spacing:0;table-layout:fixed;overflow:hidd
 th,td{text-align:left;vertical-align:top;padding:13px 10px}
 thead th{background:#dfe9f6;font-size:13px;vertical-align:bottom}
 .overview col.number{width:3%}
-.overview col.host{width:12%}
-.overview col.service_type{width:5.5%}
-.overview col.address{width:9%}
-.overview col.family_port{width:6%}
-.overview col.status{width:7%}
-.overview col.tls_baseline{width:5.5%}
-.overview col.negotiated_protocol{width:5%}
-.overview col.auto_exchange{width:10%}
-.overview col.identity{width:7%}
-.overview col.pq_works,.overview col.free_works{width:6%}
-.overview col.pq_auto,.overview col.free_auto{width:5%}
-.overview col.action{width:8%}
+.overview col.host{width:11%}
+.overview col.service_type,.overview col.family_port{width:5%}
+.overview col.address{width:8%}
+.overview col.status{width:6.5%}
+.overview col.tls_baseline,.overview col.negotiated_protocol{width:5%}
+.overview col.auto_exchange{width:9%}
+.overview col.identity,.overview col.alpn{width:6%}
+.overview col.pq_works,.overview col.free_works,.overview col.http2{width:5%}
+.overview col.pq_auto,.overview col.free_auto{width:4%}
+.overview col.action{width:7.5%}
 .overview .label{flex-wrap:wrap;gap:2px 4px}
 .overview th[scope=colgroup]{background:#163969;color:white;padding:8px 6px}
 .overview th[scope=colgroup]+th{border-left:1px solid #99bbdd}
@@ -224,11 +223,13 @@ def _html_links(report):
                 targets.setdefault((number, address, "host"), (j, k))
                 if table.get("id") == "actions":
                     targets.setdefault((number, address, "action"), (j, k))
+                elif table.get("id") == "alpn" and address:
+                    targets.setdefault((number, address, "http2"), (j, k))
     return first, targets
 
 
 def _overview_link(row, targets, key):
-    """A host links to its IP. A next step links to the highest priority applicable finding."""
+    """Link to this address's measurements or the highest priority applicable finding."""
     number = str(row["number"])
     endpoint = targets.get((number, row["address"], key))
     service = targets.get((number, "", key))
@@ -238,6 +239,8 @@ def _overview_link(row, targets, key):
     label = _html(row[key])
     if key == "host":
         label = f"<code>{label}</code>"
+    elif key == "http2":
+        label = _badge(row["http2_tone"], row[key])
     if not target:
         return label
     j, k = target
@@ -261,8 +264,9 @@ def _html_host(row, targets):
     return f"<span>{host}</span>"
 
 
-def _overview_groups(services):
-    """Keep both questions aligned across the two security properties."""
+def _overview_groups(report):
+    """Keep separate web measurements outside the automatic TLS and SSH handshake."""
+    services = report["services"]
     yield (
         "Endpoint",
         [
@@ -289,14 +293,16 @@ def _overview_groups(services):
         yield "PQ exchange", [("pq_works", "Works"), ("pq_auto", "Auto")]
         if any(s["protocol"] == "TLS" and s["details"] for s in services):
             yield "Without P-256", [("free_works", "Works"), ("free_auto", "Auto")]
+    if any(row.get("web_checked") for row in report["endpoints"]):
+        yield "Web connection", [("alpn", "ALPN"), ("http2", "HTTP/2")]
     yield "Follow-up", [("action", "Next step")]
 
 
 def _overview_cell(row, key, targets):
     if key == "host":
         return _html_host(row, targets)
-    if key == "action":
-        return _overview_link(row, targets, "action")
+    if key == "action" or (key == "http2" and row.get("web_checked")):
+        return _overview_link(row, targets, key)
     if key == "address":
         address = f"<code>{_html(row['address'])}</code>"
         if row["address_scope"] == "dns":
@@ -307,11 +313,13 @@ def _overview_cell(row, key, targets):
     if key == "status":
         return _status_badge(row[key])
     value = row.get(key, "–")
-    return _badge(row[key + "_tone"], value) if key + "_tone" in row else _html(value)
+    if value != "–" and key + "_tone" in row:
+        return _badge(row[key + "_tone"], value)
+    return _html(value)
 
 
 def _html_overview(report, targets):
-    groups = list(_overview_groups(report["services"]))
+    groups = list(_overview_groups(report))
     yield '<table class="overview" aria-label="Results by endpoint">'
     for _, columns in groups:
         yield "<colgroup>" + "".join(f'<col class="{key}">' for key, _ in columns) + "</colgroup>"
@@ -329,6 +337,8 @@ def _html_overview(report, targets):
                 name = f"{title} · {name}"
             elif title == "Automatic connection":
                 name = f"Auto · {name}"
+            elif title == "Web connection":
+                name = f"Web · {name}"
             cells.append((key, start, _html(name)))
     yield "</tr></thead><tbody>"
     for i, row in enumerate(report["endpoints"], 1):
@@ -367,6 +377,8 @@ def _html_details(tables, first):
                         status = value[2:] if value.startswith(("! ", "? ", "X ", "+ ")) else value
                         if status in STATUS_TONE:
                             cell = _status_badge(status)
+                    elif name == "HTTP/2" and value != "–":
+                        cell = _badge(web_tone(value), value)
                     yield f'<td data-heading="{_html(name)}">{cell}</td>'
                 yield "</tr>"
             yield "</tbody></table>"

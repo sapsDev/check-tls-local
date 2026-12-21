@@ -38,6 +38,16 @@ def validate_options(parser, args):
         if args.http_mode != "auto":
             parser.error("--no-http cannot be combined with --http-mode")
         args.http_mode = "no"
+    if args.http2_policy != "report" and (
+        args.pqc_only
+        or args.http_mode == "no"
+        or args.from_json
+        or args.demo
+        or args.prepare_testssl
+    ):
+        parser.error(
+            "HTTP/2 policy needs live web checks. Use --services https or --http-mode yes."
+        )
     if args.raw_details and args.details == "none":
         parser.error("--raw-details requires a detail view")
     if (args.require_ready or args.test_without_p256) and (
@@ -162,6 +172,7 @@ def baseline_checks(args, targets, engine):
             timeout=args.timeout,
             do_ping=not args.no_ping,
             skip_http=mode == "no",
+            one_address=args.one_address,
             openssl=args.pqc_openssl,
             revocation_mode=args.revocation,
             revocation_timeout=args.revocation_timeout,
@@ -189,6 +200,8 @@ def baseline_checks(args, targets, engine):
 
 def inspect_clients(args, parser, tls, ssh):
     """Check only selected clients. This runs before provisioning, DNS and remote tests."""
+    if args.http2_policy != "report" and not (tls and args.web_enabled):
+        parser.error("HTTP/2 policy needs at least one HTTPS target")
     if args.test_without_p256 and not tls:
         parser.error("--test-without-p256 requires a TLS service")
     for selected, path in ((tls, args.pqc_ca_file), (ssh, args.pqc_known_hosts)):
@@ -243,6 +256,8 @@ def run_checks(args, parser, services):
     engine = prepare_engine(parser, args) if args.tls_scan != "off" else None
     results = baseline_checks(args, baseline, engine)
     probes = []
+    # Pin the algorithm and web checks to the same DNS snapshot, including --one-address.
+    args.addresses = {(r.local.host, r.local.port): r.local.addresses for r in results}
     if args.pqc != "off":
         for protocol, host, port in args.service_types:
             probes.extend(pq_scan_endpoint(protocol, host, port, args, capabilities))
@@ -261,11 +276,18 @@ def main(argv=None):
     if args.list_tables:
         if args.require_ready or args.test_without_p256:
             parser.error("--list-tables cannot run local or remote checks")
-        print("DETAIL TABLES · Select with --tables baseline,pq,groups,p256,cert or --tables all")
+        print(
+            "DETAIL TABLES · Select with --tables baseline,alpn,pq,groups,p256,cert or --tables all"
+        )
         for key, (label, explanation, _) in TABLE_CATALOG.items():
             print(f"  {key:10}  {label} · {explanation}")
         return 0
     validate_options(parser, args)
+    args.web_enabled = (
+        not args.pqc_only
+        and args.http_mode != "no"
+        and (not services or "HTTPS" in services.values())
+    )
     if args.from_json:
         return show_saved_report(args, parser)
     if args.demo:

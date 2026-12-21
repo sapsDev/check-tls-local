@@ -7,8 +7,10 @@ import ssl
 import sys
 import textwrap
 
+from .h2client import h2_version
 from .probes import SSH_MLKEM_KEX, SSH_PQ_KEX, SSH_PQ_SIGS, TLS_PQ_GROUPS, TLS_PQ_SIGS
 from .runtime import plain_text
+from .web import alpn_available
 
 TLS_REFERENCE = "X25519MLKEM768"
 TLS_FIX = "Use --pqc-openssl with OpenSSL 3.5+ and the required groups enabled."
@@ -134,6 +136,34 @@ def readiness(args, caps, tls, ssh):
                 f"Python {sys.version.split()[0]} · {ssl.OPENSSL_VERSION} · baseline handshake",
             )
         )
+        if getattr(args, "web_enabled", False):
+            available = alpn_available()
+            rows.append(
+                _row(
+                    "Python ALPN",
+                    "READY" if available else "LIMITED",
+                    "Offers h2 and http/1.1."
+                    if available
+                    else "This Python TLS client cannot offer ALPN.",
+                    "" if available else "Use Python with ALPN support to test HTTP/2.",
+                )
+            )
+            if available:
+                backend = h2_version()
+                rows.append(
+                    _row(
+                        "HTTP/2 check",
+                        "READY",
+                        f"SETTINGS and HEAD / with h2 {backend}."
+                        if backend
+                        else "Built-in SETTINGS check.",
+                        ""
+                        if backend
+                        else "Install the Python h2 package (4.x) for an optional HEAD / request.",
+                    )
+                )
+            elif args.http2_policy != "report":
+                gaps.append("Python ALPN")
     for selected, protocol, name, path, flag in (
         (tls, "TLS", "OpenSSL CLI", args.pqc_openssl, "--pqc-openssl"),
         (ssh, "SSH", "SSH client", args.pqc_ssh, "--pqc-ssh"),

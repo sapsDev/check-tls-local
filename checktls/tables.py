@@ -8,6 +8,7 @@ from .exchange import exchange_view, group_result, p256_version, protocol_used
 from .model import KNOWN_SEVERITIES
 from .probes import SSH_PQ_KEX, TLS_PQ_GROUPS
 from .runtime import plain_text
+from .web import web_rows
 
 ISSUE_TAG = {"bad": "X ACTION", "unknown": "? UNKNOWN", "warn": "! REVIEW", "info": "i Info"}
 ADDRESS = ["No.", "IP address", "Host", "Service:Port"]
@@ -62,6 +63,13 @@ TABLE_CATALOG = {
             "Worst finding",
             "TLS baseline",
         ],
+    ),
+    "alpn": (
+        "Web · ALPN and HTTP/2 by address",
+        "Python offers h2 and http/1.1 together, then h2 alone if needed. None means no ALPN selection. "
+        "HTTP/2 requires h2 and valid server SETTINGS. HEAD / is an additional application check. "
+        "Even a 403 or 500 confirms the protocol. A dash means no result for this attempt.",
+        ADDRESS + ["Offered", "Selected", "Web TLS", "HTTP/2", "SETTINGS", "HEAD /", "Details"],
     ),
     "names": (
         "DNS and certificate names",
@@ -178,6 +186,8 @@ TABLE_CATALOG = {
     ),
 }
 TABLE_ALIASES = dict(
+    http2="alpn",
+    h2="alpn",
     chain="cert",
     expiry="validity",
     algorithms="groups",
@@ -398,6 +408,7 @@ def detail_tables(services, results, pq_results, args):
             "routes",
             "layers",
             "baseline",
+            "alpn",
             "pq",
             "p256",
             "validity",
@@ -437,6 +448,10 @@ def detail_tables(services, results, pq_results, args):
         if base:
             b = dict(service["baseline"])
             loc = base.local
+            if "alpn" in data:
+                for ip, attempts in loc.web.items():
+                    for cells in web_rows(attempts):
+                        append("alpn", num, ip, *target, *cells)
             validity = _validity_cells(loc, b, service["issues"])
             grading = _grading_cells(base.testssl, service["grade"], args.tls_scan)
             network = _network_cells(loc, args.no_ping)

@@ -23,7 +23,8 @@ from .model import (
     grade_meets_minimum,
     severity_at_least,
 )
-from .runtime import detect_http_service, ping_check, resolve_addresses, resolve_cname, tcp_check
+from .runtime import ping_check, resolve_addresses, resolve_cname, tcp_check
+from .web import probe_web
 
 
 def check_local(
@@ -37,6 +38,7 @@ def check_local(
     revocation_max_download_bytes: int,
     revocation_cache: RevocationCache,
     skip_http: bool = False,
+    one_address: bool = False,
     openssl: str = "openssl",
 ) -> LocalResult:
     client = CertificateClient(openssl)
@@ -107,11 +109,12 @@ def check_local(
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         result.errors.append(str(exc))
 
-    if result.verified and not skip_http:
-        result.http_detected = detect_http_service(
-            host,
-            port,
-            timeout=max(2, timeout),
+    if not skip_http:
+        # Each web socket verifies the requested name and chain independently.
+        for address in result.addresses[:1] if one_address else result.addresses:
+            result.web[address] = probe_web(host, address, port, timeout)
+        result.http_detected = any(
+            attempt["http_version"] for attempts in result.web.values() for attempt in attempts
         )
 
     return result

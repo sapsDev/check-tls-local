@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .model import HostResult, LocalResult, RevocationResult, TestsslResult
 from .probes import pq_category
+from .web import H2_ONLY, NORMAL
 
 
 def example_report(args):
@@ -109,6 +110,21 @@ def example_report(args):
     data[1]["forced_probes"][hybrid] = dict(data[1]["default_probe"], group=hybrid)
     data[3]["default_probe"]["fingerprint"] = "SHA256:ExampleValue"
     data[4]["fallback"] = "UNKNOWN"
+
+    def web_response(offer, selected, status):
+        h2 = selected == "h2"
+        return dict(
+            offered=list(offer),
+            selected=selected,
+            tls="TLSv1.3",
+            verified=True,
+            settings=h2,
+            head=True,
+            status=status,
+            http_version="2" if h2 else "1.1",
+            error="",
+        )
+
     baseline = []
     for r in data[:3]:
         local_result = LocalResult(
@@ -132,6 +148,14 @@ def example_report(args):
             days_left=64,
             revocation=RevocationResult(status="GOOD"),
         )
+        if r["port"] == 443 and not args.no_http and args.http_mode != "no":
+            local_result.web[r["address"]] = (
+                [web_response(NORMAL, "h2", 200)]
+                if r["host"] == "web.example"
+                else [web_response(NORMAL, "http/1.1", 403), web_response(H2_ONLY, "h2", 403)]
+            )
+        else:
+            local_result.http_detected = None
         baseline.append(
             HostResult(
                 local_result,

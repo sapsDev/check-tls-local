@@ -8,6 +8,7 @@ from . import SCRIPT_VERSION
 from .evidence import add_issue, assess_address, baseline_report
 from .exchange import exchange_view, p256_overview
 from .tables import baseline_result, detail_tables
+from .web import http2_result, web_overview
 
 
 def report_endpoint(key):
@@ -26,10 +27,15 @@ STATUS_TONE = {
 }
 TONE_STATUS = {tone: status for status, tone in STATUS_TONE.items() if status != "PLAN"}
 ADDRESS_FIELDS = ("possible", "standard", "identity", "p256")
-POLICY_DATE = "2026-12-17"
+POLICY_DATE = "2026-12-21"
 
 
 SHORT_ACTION = {
+    "H2_REQUIRED": "Enable HTTP/2",
+    "H2_FORBIDDEN": "Disable HTTP/2",
+    "H2_FAILED": "Check HTTP/2 framing",
+    "H2_UNKNOWN": "Check web connection",
+    "H2_HEAD": "Check HTTP/2 response",
     "REVOKED": "Replace certificate",
     "VALIDITY": "Check validity",
     "EXPIRY": "Renew certificate",
@@ -98,7 +104,9 @@ def endpoint_rows(services, records, results):
     rows = []
     for number, service in enumerate(services, 1):
         key = service["protocol"], service["host"], service["port"]
-        outcome, tone = baseline_result(baseline.get(key))
+        base = baseline.get(key)
+        web = base.local.web if base else {}
+        outcome, tone = baseline_result(base)
         details = service["details"]
         items = [(d["address"], d) for d in details]
         if not items:
@@ -155,7 +163,10 @@ def endpoint_rows(services, records, results):
                     p256_exchange="–",
                     p256_keys="–",
                 )
-            if len(details) > 1:
+            row.update(web_overview(web.get(address, [])))
+            if row["web_checked"] and not detail:
+                row["address_scope"] = "web"
+            if len(items) > 1:
                 relevant = [
                     finding
                     for finding in service["issues"]
@@ -226,15 +237,98 @@ def _prioritize(issues):
     return sorted(unique.values(), key=priority)
 
 
+def _assess_web(local, policy, issues, one_address):
+    """Grade HTTP/2 separately from PQ and certificate checks, once per IP."""
+    passed = True
+    addresses = local.addresses[:1] if one_address else local.addresses
+    if not addresses and policy != "report":
+        add_issue(
+            issues,
+            11,
+            "unknown",
+            "H2_UNKNOWN",
+            "No HTTP/2 measurements",
+            "Resolve connection errors and repeat the HTTPS check.",
+        )
+        return False
+    for ip in addresses:
+        attempts = local.web.get(ip, [])
+        if not attempts and policy == "report":
+            continue
+        state = http2_result(attempts) if attempts else "Unknown"
+        if policy == "forbid" and state in ("Yes", "Failed"):
+            passed = False
+            add_issue(
+                issues,
+                9,
+                "bad",
+                "H2_FORBIDDEN",
+                "h2 selected despite HTTP/2 shutdown policy",
+                "Remove h2 from ALPN on the TLS listener, including proxies and load balancers.",
+                ip,
+            )
+        elif state == "No" and policy == "require":
+            passed = False
+            add_issue(
+                issues,
+                9,
+                "bad",
+                "H2_REQUIRED",
+                "Neither offer negotiated h2",
+                "Check HTTP/2 support and enable h2 in the HTTPS listener's ALPN list.",
+                ip,
+            )
+        elif state == "Failed":
+            passed = False
+            add_issue(
+                issues,
+                9,
+                "bad" if policy == "require" else "warn",
+                "H2_FAILED",
+                "h2 selected without a valid HTTP/2 preface",
+                "Check the HTTP/2 listener and proxy protocol settings. See alpn for the connection error.",
+                ip,
+            )
+        elif state == "Unknown":
+            passed = False
+            add_issue(
+                issues,
+                12,
+                "unknown",
+                "H2_UNKNOWN",
+                "HTTP/2 check inconclusive",
+                "Check Python ALPN, the trust store and connectivity. See alpn for the failed attempt.",
+                ip,
+            )
+        elif state == "Yes" and attempts[-1]["error"]:
+            add_issue(
+                issues,
+                19,
+                "warn",
+                "H2_HEAD",
+                "HTTP/2 confirmed, HEAD / inconclusive",
+                "Inspect the HTTP/2 application and proxy logs for this request.",
+                ip,
+            )
+    return passed
+
+
 def service_report(key, local, records, args):
     issues = []
     baseline = baseline_report(local, args, issues)
     details = [assess_address(r, args, issues) for r in records]
+    label = getattr(args, "service_types", {}).get(key) if args.services else None
+    web_policy_met = None
+    if local and (label == "HTTPS" or (not args.services and args.http_mode != "no")):
+        web_ok = _assess_web(local.local, args.http2_policy, issues, args.one_address)
+        if args.http2_policy != "report":
+            web_policy_met = web_ok
     service = dict(
         protocol=key[0],
         host=key[1],
         port=key[2],
         baseline=baseline,
+        http2_policy_met=web_policy_met,
         details=details,
         grade=local.testssl.worst_grade if local and local.testssl else "–",
         life=(str(local.local.days_left) + "d")
@@ -277,7 +371,6 @@ def service_report(key, local, records, args):
         if records
         else None,
     )
-    label = getattr(args, "service_types", {}).get(key) if getattr(args, "services", None) else None
     label = label or next((r["service_type"] for r in records if r.get("service_type")), None)
     set_service_metadata(
         service, local.local if local else None, label, args.http_mode, args.one_address
@@ -301,6 +394,8 @@ def build_admin_report(results, pq_results, args, clients):
         reasons.append("baseline failed")
     if args.pqc == "require" and any(not r["passed"] for r in pq_results):
         reasons.append("PQ policy unconfirmed on one or more addresses")
+    if any(s["http2_policy_met"] is False for s in services):
+        reasons.append("HTTP/2 policy failed or inconclusive")
     if args.strict and any(s["status"] != "OK" for s in services):
         reasons.append("at least one service requires attention")
     if pq_results:
@@ -309,6 +404,8 @@ def build_admin_report(results, pq_results, args, clients):
         policy = f"PQ policy per tested address · {target} · {mode}"
     else:
         policy = "Baseline only · PQ and P-256 checks disabled"
+    if args.http2_policy != "report":
+        policy += " · HTTP/2 " + ("required" if args.http2_policy == "require" else "forbidden")
     if results and not args.demo:
         policy += (
             " · grading off" if args.tls_scan in (None, "off") else " · testssl.sh " + args.tls_scan
@@ -335,8 +432,10 @@ def build_admin_report(results, pq_results, args, clients):
         notes.append(
             "Independent path validation requires Python cryptography 42 or newer and trusted root certificates."
         )
-    if args.one_address and pq_results:
-        notes.append("Algorithm checks used only the first resolved address for each service.")
+    if args.one_address:
+        notes.append(
+            "Address-specific checks used only the first resolved address for each service."
+        )
     if not results and pq_results:
         notes.append("The run skipped certificate expiration, revocation and testssl.sh checks.")
     return dict(

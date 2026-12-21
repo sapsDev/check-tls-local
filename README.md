@@ -1,6 +1,6 @@
 # check-tls-local
 
-Check Transport Layer Security (TLS) and Secure Shell (SSH) services from a terminal. For each address and port, see what this scanner negotiates automatically and what a client can request explicitly. Find out whether a verified TLS connection can combine post-quantum (PQ) key exchange with a certificate path free of P-256.
+Check Transport Layer Security (TLS) and Secure Shell (SSH) services from a terminal. For each address and port, see what this scanner negotiates automatically and what a client can request explicitly. Check HTTP/2 support on HTTPS services. Find out whether a verified TLS connection can combine post-quantum (PQ) key exchange with a certificate path free of P-256.
 
 [Sample output](examples/example_output.txt) · [Setup and troubleshooting](docs/setup.md) · [Testing](docs/testing.md) · [Changes](CHANGELOG.md) · [MIT license](LICENSE)
 
@@ -9,7 +9,7 @@ Check Transport Layer Security (TLS) and Secure Shell (SSH) services from a term
 Use Python 3.9 or newer. Run the demo from the repository directory, then check the local TLS client. Both commands work without contacting a server.
 
 ```sh
-python3 check_tls_local.py --demo --tables actions,routes,layers,alerts
+python3 check_tls_local.py --demo --tables actions,alpn,routes,layers,alerts
 python3 check_tls_local.py --check-tools --services https --test-without-p256
 ```
 
@@ -37,7 +37,27 @@ python3 check_tls_local.py --services https,pop3s,ssh --pqc-known-hosts "$HOME/.
 
 Use `--services https:8443,imaps,smtps,ldaps,tls:9443` for custom ports and other services that begin with TLS. The scanner skips account logins and does not implement STARTTLS. A successful handshake alone cannot confirm that the application works.
 
-For multiple hosts, replace the hostname with `-f hosts`. Use one hostname or address per line in a UTF-8 file. `#` starts a comment. Each selected service runs on every listed host. `--one-address` limits algorithm tests to the first address per host. Review [what each mode contacts](docs/setup.md#network-access) before scheduling a run.
+For multiple hosts, replace the hostname with `-f hosts`. Use one hostname or address per line in a UTF-8 file. `#` starts a comment. Each selected service runs on every listed host. `--one-address` limits web and algorithm tests to the first address per host. Review [what each mode contacts](docs/setup.md#network-access) before scheduling a run.
+
+## Check HTTP/2 over TLS
+
+HTTPS scans include this check by default. The following command shows web details and skips PQ and P-256 probes.
+
+```sh
+python3 check_tls_local.py --services https --pqc off --tables alpn server.example.org
+```
+
+**ALPN** (Application-Layer Protocol Negotiation) shows what the server chose when Python offered `h2` and `http/1.1` in that order. If the server chose HTTP/1.1 or selected no protocol, the scanner tries `h2` alone on the same IP address. **HTTP/2** covers both attempts. A dash means no result.
+
+| ALPN | HTTP/2 | What it means |
+|---|---|---|
+| `h2` | Yes | The first verified TLS connection negotiated HTTP/2 and received a valid initial SETTINGS frame. |
+| `http/1.1` or None | Yes | HTTP/2 worked only on the second offer. Check protocol preferences if clients should use it automatically. |
+| `http/1.1` or None | No | The server rejected the HTTP/2-only offer or selected no protocol. |
+| Any | Failed | The server selected `h2` on one attempt, but the scanner could not confirm valid SETTINGS. Inspect the TLS terminator. |
+| Any | Unknown | Check Python's ALPN support, connectivity and certificate trust in [Setup](docs/setup.md#check-http2-support). |
+
+By default, **No** is informational. To enforce a policy on each tested web address, choose one flag. `--require-http2` accepts either successful offer. `--forbid-http2` fails on any `h2` selection, even with broken SETTINGS. Both policies fail with exit 1 on missing or inconclusive evidence. Other baseline and PQ requirements still apply.
 
 ## Read the overview
 
@@ -65,23 +85,25 @@ Rows sharing a service number refer to the same hostname and port. Compare their
 
 New scans use **REVIEW** in place of **PLAN**. A P-256 exchange available only for compatibility is informational. Automatic use of P-256, a P-256 TLS server key or a P-256 issuer key in the verified path prompts review. If the automatic exchange is classical and the server rejects every tested PQ group, the default policy produces **ACTION** when the tests are conclusive. A failed individual group can coexist with a successful PQ result.
 
-**TLS baseline** covers DNS, TCP, certificate trust and hostname, validity dates, remaining lifetime, revocation and optional grading once per hostname and port. A valid certificate with six days left fails the default 30-day threshold. Baseline results are shared across addresses. SSH has no TLS baseline. `--pqc-only` skips the baseline. `--pqc off` runs only the TLS baseline and skips all PQ and P-256 probes.
+**TLS baseline** covers DNS, TCP, certificate trust and hostname, validity dates, remaining lifetime, revocation and optional grading once per hostname and port. A valid certificate with six days left fails the default 30-day threshold. Web checks run separately per address. SSH has no TLS baseline. `--pqc-only` skips the entire baseline including web checks. `--pqc off` keeps the baseline and skips PQ and P-256 probes.
 
 ## Investigate without reconnecting
 
 ```sh
 python3 check_tls_local.py --from-json run.json --details all --html report.html
+python3 check_tls_local.py --from-json run.json --tables alpn
 python3 check_tls_local.py --from-json run.json --tables routes,layers,pq,groups,p256
 python3 check_tls_local.py --from-json run.json --tables alerts,probes,findings
 ```
 
-Replay accepts JSON from 2.6.0, 2.6.1, 2.7.0, 2.8.0, 2.8.1 and 2.9.0. It preserves the scan time, priorities and exit code. Older **PLAN** labels appear as **REVIEW**. Missing measurements require a fresh scan.
+Replay accepts JSON from 2.6.0 through 2.10.0. It preserves the scan time, priorities and exit code. Older **PLAN** labels appear as **REVIEW**. Reports before 2.10.0 need a fresh scan for ALPN and HTTP/2 evidence.
 
 | Select with `--tables` | What to look for |
 |---|---|
 | `actions` | Prioritized findings, what to change and how to verify it |
 | `routes`, `layers` | Both goals on one TLS connection, automatic connection by layer |
 | `baseline`, `names`, `tls` | Network checks, certificate names, Python TLS, web detection and optional grading |
+| `alpn` (alias `http2`) | Protocols offered and selected, TLS version, HTTP/2 SETTINGS and HTTP response per attempt |
 | `pq`, `groups`, `ssh-groups` | Successful and verified exchanges, results per TLS or SSH group |
 | `p256` | TLS 1.2 and 1.3 separately, SSH, signing keys and hybrid groups |
 | `validity`, `cert` | Dates, renewal, revocation, issuer and certificate path |
@@ -90,7 +112,7 @@ Replay accepts JSON from 2.6.0, 2.6.1, 2.7.0, 2.8.0, 2.8.1 and 2.9.0. It preserv
 
 In `pq`, **1/6** means one of six extra single-group trials negotiated the requested group. The automatic, signature and restricted tests are separate. In `alerts`, **40** means the handshake failed without identifying the exact cause. **70** means the peer rejected the protocol version. See [RFC 8446, section 6.2](https://www.rfc-editor.org/rfc/rfc8446.html#section-6.2).
 
-Use `--list-tables` for all 17 names. By default the scanner shows selected details for services needing attention. `--details all` shows all applicable tables and services. Explicit `--tables` selections include every service unless you add `--details errors`. `--details none` keeps the overview. Display options never start extra tests.
+Use `--list-tables` for all 18 names. By default the scanner shows selected details for services needing attention. `--details all` shows all applicable tables and services. Explicit `--tables` selections include every service unless you add `--details errors`. `--details none` keeps the overview. Display options never start extra tests.
 
 Terminal width is detected automatically. Set `--width 244` for a wide saved listing. Use `--palette light` for a bright terminal or `--no-color` for plain text.
 
@@ -101,8 +123,10 @@ The default `--pqc require --pqc-policy nist` requires an ML-KEM exchange on eac
 | Exit | Meaning |
 |---|---|
 | 0 | Required checks passed. The demo returns 0 and shows a simulated decision. |
-| 1 | A baseline or required exchange failed or could not be confirmed. With `--strict`, any service status other than OK also fails. `--check-tools` returns 1 for missing required local capabilities. |
+| 1 | A baseline check, exchange requirement or HTTP/2 policy failed or could not be confirmed. With `--strict`, any service status other than OK also fails. `--check-tools` returns 1 for missing required local capabilities. |
 | 2 | Invalid arguments, file or setup error, including a failed `--require-ready` check. |
 | 130 | Interrupted at the keyboard. |
 
-For additional requirements, inspect `admin.endpoints` in JSON. `pq_policy_met` records a qualifying exchange. `pq_policy_verified` additionally requires verified identity on that exchange. For TLS, require `combined_works` or `combined_auto` to equal `Yes` if both goals are mandatory. `--test-without-p256` adds evidence without requiring a positive result. See `admin.services` for aggregate results and `pqc.results` for individual attempts. Keep real inventories, reports and keys outside the repository.
+In JSON, read `alpn` and `http2` in `admin.endpoints` for each address. `admin.services[].http2_policy_met` records the service decision or `null` when no HTTP/2 policy applies. See `results[].local.web` for each offer and response by IP.
+
+For exchange requirements, inspect `admin.endpoints`. `pq_policy_met` records a qualifying exchange. `pq_policy_verified` additionally requires verified identity on that exchange. For TLS, require `combined_works` or `combined_auto` to equal `Yes` if both goals are mandatory. `--test-without-p256` adds evidence without requiring a positive result. See `admin.services` for aggregate results and `pqc.results` for individual attempts. Keep real inventories, reports and keys outside the repository.

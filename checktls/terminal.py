@@ -19,6 +19,9 @@ from .legend import (
 )
 from .model import serialise_result
 from .runtime import plain_text, terminal_supports_color
+from .web import web_tone
+
+_PAIRS = {"pq_works": "PQ exchange", "free_works": "Without P-256", "alpn": "Web connection"}
 
 
 class ReportColor:
@@ -133,7 +136,7 @@ class _Terminal:
             any(s["baseline"] for s in report["services"]),
         )
         for columns in layout:
-            labels = {"pq_works": ("PQ exchange", 2), "free_works": ("Without P-256", 2)}
+            labels = {key: (name, 2) for key, name in _PAIRS.items()}
             keys = [k for k, _, _ in columns]
             if "negotiated_protocol" in keys and "auto_exchange" in keys:
                 labels["negotiated_protocol"] = (
@@ -191,6 +194,10 @@ class _Terminal:
                 values = list(values)
                 name = values[4][2:]
                 values[4] = (name, STATUS_TONE.get(name, "info"))
+            elif table["id"] == "alpn":
+                values = list(values)
+                column = headers.index("HTTP/2")
+                values[column] = (values[column], web_tone(values[column]))
             elif table["id"] in (
                 "routes",
                 "baseline",
@@ -272,15 +279,13 @@ def _overview_layout(rows, width, pq, baseline):
         )
 
     def field(key, heading, limit=45):
-        return (
-            key,
-            heading,
-            max(
-                6 if heading in ("Auto", "Works") else 0,
-                len(heading),
-                min(limit, content_width(key)),
-            ),
-        )
+        return key, heading, max(len(heading), min(limit, content_width(key)))
+
+    def pair(key, title, other, other_title):
+        # Leave room for the group label even with only one space between cells.
+        left, right = field(key, title), field(other, other_title)
+        width = max(left[2], len(_PAIRS[key]) - right[2] - 1)
+        return [(key, title, width), right]
 
     def span(columns, gap=2):
         return sum(w + gap for _, _, w in columns) - gap
@@ -301,10 +306,12 @@ def _overview_layout(rows, width, pq, baseline):
                 field("auto_exchange", "Negotiated key exchange"),
             ],
             [field("identity", "Server identity")],
-            [field("pq_works", "Works"), field("pq_auto", "Auto")],
+            pair("pq_works", "Works", "pq_auto", "Auto"),
         ]
         if any(row["protocol"] == "TLS" for row in rows):
-            groups.append([field("free_works", "Works"), field("free_auto", "Auto")])
+            groups.append(pair("free_works", "Works", "free_auto", "Auto"))
+    if any(row.get("web_checked") for row in rows):
+        groups.append(pair("alpn", "ALPN", "http2", "HTTP/2"))
     if baseline:
         cert = [field("life", "Expires in")]
         if any(row["grade"] not in ("–", "-") for row in rows):
@@ -321,13 +328,17 @@ def _overview_layout(rows, width, pq, baseline):
         return [cols], 1
     compact = []
     for key, title, size in cols:
-        if key == "family_port":
+        if key == "number":
+            title = "#"
+        elif key == "family_port":
             title = "Family / Port"
+        elif key == "life":
+            title = "Days left"
         longest_word = max(map(len, title.split()))
         if key == "auto_exchange":
             longest_word = len("key exchange")
-        elif title in ("Works", "Auto"):
-            longest_word = 6
+        elif key in _PAIRS:
+            longest_word = size
         compact.append((key, title, min(size, max(longest_word, content_width(key)))))
     for gap in (2, 1):
         extra = width - span(compact, gap)

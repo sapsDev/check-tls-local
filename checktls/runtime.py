@@ -6,13 +6,10 @@ import os
 import re
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-from . import DEFAULT_USER_AGENT
 
 
 def run_command(
@@ -103,29 +100,6 @@ def tcp_check(host: str, port: int, *, timeout: int) -> bool:
         with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
-        return False
-
-
-def detect_http_service(host: str, port: int, *, timeout: int) -> bool:
-    """Recognize HTTP by its status line, independent of the port number."""
-    try:
-        context = ssl.create_default_context()
-        if ssl.HAS_ALPN:
-            context.set_alpn_protocols(["http/1.1"])
-        authority = f"[{host}]" if ":" in host else host.encode("idna").decode("ascii")
-        if port != 443:
-            authority += f":{port}"
-        request = (
-            f"HEAD / HTTP/1.1\r\n"
-            f"Host: {authority}\r\n"
-            f"User-Agent: {DEFAULT_USER_AGENT}\r\n"
-            "Connection: close\r\n\r\n"
-        )
-        with socket.create_connection((host, port), timeout=timeout) as raw_socket:
-            with context.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
-                tls_socket.sendall(request.encode("ascii"))
-                return tls_socket.recv(512).startswith(b"HTTP/")
-    except (OSError, UnicodeError, NotImplementedError):
         return False
 
 

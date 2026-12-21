@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LIST",
         action="append",
         default=[],
-        help="Show detail tables in the given order, such as baseline,pq,groups,p256,cert. Repeat as needed. Selected tables include all services by default.",
+        help="Show detail tables in the given order, such as baseline,alpn,pq,groups,p256,cert. Repeat as needed. Selected tables include all services by default.",
     )
     group.add_argument(
         "--sort",
@@ -252,13 +252,29 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "yes", "no"),
         default="auto",
         help=(
-            "Detect web services (auto), force HTTP checks (yes), or skip local HTTP detection (no)"
+            "Check ALPN and HTTP on each address. Detect web services (auto), label as HTTPS (yes), or skip web checks (no)."
         ),
     )
     group.add_argument(
         "--no-http",
         action="store_true",
         help="Short for --http-mode no",
+    )
+    web = group.add_mutually_exclusive_group()
+    web.add_argument(
+        "--require-http2",
+        action="store_const",
+        const="require",
+        dest="http2_policy",
+        default="report",
+        help="Require a verified h2 connection with valid HTTP/2 SETTINGS on every tested web address.",
+    )
+    web.add_argument(
+        "--forbid-http2",
+        action="store_const",
+        const="forbid",
+        dest="http2_policy",
+        help="Fail if a web address selects h2 or the check is inconclusive. Use to verify an intentional HTTP/2 shutdown.",
     )
     group.add_argument(
         "--revocation",

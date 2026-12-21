@@ -100,6 +100,7 @@ class Reports(unittest.TestCase):
 
     def test_baseline_only_with_multiple_dns_addresses(self):
         self.a.pqc = "off"
+        self.baseline[0].local.web.clear()
         self.baseline[0].local.addresses.append("2001:db8::10")
         rep = assessment.build_admin_report(self.baseline[:1], [], self.a, [])
         self.assertEqual([r["family_port"] for r in rep["endpoints"]], ["IPv4:443", "IPv6:443"])
@@ -269,7 +270,7 @@ class Reports(unittest.TestCase):
         self.a.tables = list(tables.TABLE_CATALOG)
         self.a.details = "all"
         rep = assessment.build_admin_report(self.baseline, self.r, self.a, [])
-        self.assertEqual(len(rep["tables"]), 17)
+        self.assertEqual(len(rep["tables"]), 18)
         for page in rep["tables"]:
             self.assertTrue(page["rows"])
             for row in page["rows"]:
@@ -278,7 +279,7 @@ class Reports(unittest.TestCase):
             f = Path(directory) / "test.html"
             html_report.write_admin_html(f, rep)
             src = f.read_text(encoding="utf-8")
-            self.assertEqual(src.count("<table "), 18)
+            self.assertEqual(src.count("<table "), 19)
             self.assertFalse(
                 set(re.findall('href="#([^"]+)"', src)) - set(re.findall('id="([^"]+)"', src))
             )
@@ -334,7 +335,9 @@ class Reports(unittest.TestCase):
         self.a.pqc = "off"
         self.a.details = "all"
         rep = assessment.build_admin_report(self.baseline, [], self.a, [])
-        self.assertEqual([v["id"] for v in rep["tables"]], ["baseline", "names", "validity", "tls"])
+        self.assertEqual(
+            [v["id"] for v in rep["tables"]], ["baseline", "alpn", "names", "validity", "tls"]
+        )
         self.assertNotIn("PQ policy", rep["policy"])
 
     def test_unsupported_table_fails_before_scan(self):

@@ -427,7 +427,9 @@ def pq_scan_endpoint(protocol, host, port, args, capabilities):
     """Return a separate assessment for each address selected for this service."""
     algorithms = _client_algorithms(protocol, capabilities)
     try:
-        addresses = resolve_addresses(host, port)
+        addresses = getattr(args, "addresses", {}).get((host, port)) if protocol == "TLS" else None
+        if addresses is None:
+            addresses = resolve_addresses(host, port)
     except (OSError, UnicodeError) as e:
         addresses = []
         dns_error = str(e)

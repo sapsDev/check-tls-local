@@ -56,6 +56,20 @@ def _legend(report):
             "TLS baseline",
             "Network, certificate, expiry threshold and optional grading per hostname and port. Status also covers PQ and P-256 when tested.",
         )
+    if any(e.get("web_checked") for e in rows):
+        yield (
+            "ALPN",
+            "Application-Layer Protocol Negotiation on a separate Python TLS connection offering h2 and http/1.1. None = no selection.",
+        )
+        yield (
+            "HTTP/2",
+            "Yes = h2 and valid SETTINGS on a verified connection, possibly with h2 alone. No = no h2 on either offer. Failed = h2 selected but protocol check failed. See alpn.",
+        )
+    elif report.get("saved") and any(s["baseline"] for s in services):
+        yield (
+            "Web",
+            "No per-address ALPN results in this file. Replaying a report makes no connections.",
+        )
     if any(s["details"] for s in services):
         yield (
             "PQ exchange",

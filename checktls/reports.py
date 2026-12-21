@@ -18,7 +18,7 @@ from .runtime import plain_text, save_private_report
 from .tables import detail_tables
 from .terminal import print_security_report
 
-REPLAY_VERSIONS = ("2.6.0", "2.6.1", "2.7.0", "2.8.0", "2.8.1", SCRIPT_VERSION)
+REPLAY_VERSIONS = ("2.6.0", "2.6.1", "2.7.0", "2.8.0", "2.8.1", "2.9.0", SCRIPT_VERSION)
 
 
 def show_saved_report(args, parser):
@@ -86,6 +86,7 @@ def show_saved_report(args, parser):
                         cipher=local_result.get("cipher", "–"),
                         addresses=local_result.get("addresses", []),
                         http_detected=local_result.get("http_detected"),
+                        web=local_result.get("web", {}),
                     ),
                     passed=item.get("passed"),
                     failures=item.get("failures", []),
@@ -166,6 +167,7 @@ def finish_reports(results, pq_results, args, clients, capabilities, testssl_eng
                 "min_grade": args.min_grade,
                 "fail_severity": args.fail_severity,
                 "fail_on_scan_warning": args.fail_on_scan_warning,
+                "http2_policy": args.http2_policy,
                 "http_mode": "by-service" if args.services else args.http_mode,
                 "services": list(
                     dict.fromkeys(
