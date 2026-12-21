@@ -38,6 +38,19 @@ def _report_size(report):
     return count(report["services"], "service") + " · " + count(report["endpoints"], "endpoint")
 
 
+def _revocation_tone(value, *, method=False):
+    """A missing staple or distribution point is neutral for that method."""
+    return {
+        "Good": "good",
+        "No revocation reported": "good",
+        "Revoked": "bad",
+        "Unknown": "unknown",
+        "Unavailable": "unknown",
+        "Not checked": "unknown",
+        "Not provided": "muted" if method else "unknown",
+    }.get(value, "muted")
+
+
 def _legend(report):
     """Explain only the fields and special cases relevant to this run."""
     services = report["services"]
@@ -56,6 +69,24 @@ def _legend(report):
             "TLS baseline",
             "Network, certificate, expiry threshold and optional grading per hostname and port. Status also covers PQ and P-256 when tested.",
         )
+    if any(e.get("revocation_checked") for e in rows):
+        yield (
+            "Revocation",
+            "One server certificate per hostname and port, shared across IP rows. Only verified, current evidence counts. Revoked overrides Good.",
+        )
+        yield (
+            "OCSP",
+            "Online Certificate Status Protocol. Stapling checks a response sent by the TLS server. Absent is neutral in this check. Direct OCSP queries the issuer’s responder.",
+        )
+        yield (
+            "CRL",
+            "Certificate Revocation List. Good means the serial number was absent from a valid list. Either OCSP or a CRL can establish Good.",
+        )
+        if any(t["id"] == "revocation" and t["rows"] for t in report.get("tables", [])):
+            yield (
+                "Method results",
+                "Not provided = no supported URL. OCSP Unknown = responder could not determine status. Unavailable = no usable evidence. Update times refer to status data in UTC.",
+            )
     if any(e.get("web_checked") for e in rows):
         yield (
             "ALPN",

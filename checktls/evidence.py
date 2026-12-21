@@ -11,6 +11,8 @@ from .model import (
     severity_at_least,
 )
 from .probes import pq_category, pq_is_p256_group, pq_is_signature, pq_is_transport_error
+from .revocation import label as revocation_label
+from .revocation import revocation_issue
 from .runtime import plain_text
 
 
@@ -209,17 +211,10 @@ def baseline_report(result, args, issues):
             "Could not read certificate",
             "Check OpenSSL and the certificate output.",
         )
-    if args.revocation != "off" and local.revocation.status not in ("GOOD", "REVOKED"):
-        note(
-            27,
-            "unknown" if args.revocation == "hard" else "warn",
-            "REVOCATION",
-            "Revocation status unknown",
-            "Check the issuer response and access to the revocation list.",
-        )
-    rev = {"GOOD": "No revocation reported", "OFF": "Off", "REVOKED": "Revoked"}.get(
-        local.revocation.status, "Unknown"
-    )
+    issue = revocation_issue(local.revocation, args.revocation)
+    if issue:
+        note(*issue)
+    rev = revocation_label(local.revocation.status)
     http = {None: "Not tested", True: "HTTP detected", False: "HTTP unconfirmed"}
     rows.extend(
         [

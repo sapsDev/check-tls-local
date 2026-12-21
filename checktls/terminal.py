@@ -13,6 +13,7 @@ from .legend import (
     _legend,
     _pq_summary,
     _report_size,
+    _revocation_tone,
     _scope,
     _status_counts,
     _version,
@@ -176,19 +177,18 @@ class _Terminal:
             self.line("No rows match this selection.")
             return
         self.line(table["intro"])
+        result = headers.index("Result") if table["id"] == "revocation" else None
+        markers = table["id"] in ("actions", "revocation")
         # On narrow screens use labels instead of splitting technical terms into fragments.
-        if self.width < 10 * len(headers) and len(headers) > 5:
-            for values in rows:
-                print("─" * self.width)
-                for name, value in zip(headers, values):
-                    self.row(
-                        [name, value],
-                        [min(27, self.width // 3), self.width - min(27, self.width // 3) - 2],
-                    )
-            return
-        widths = _detail_widths(headers, rows, self.width)
-        self.row(headers, widths, heading=True)
-        print("  ".join("─" * size for size in widths))
+        min_width = 120 if result is not None else 10 * len(headers)
+        narrow = self.width < min_width and len(headers) > 5
+        if narrow:
+            label_width = min(27, self.width // 3)
+            widths = [label_width, self.width - label_width - 2]
+        else:
+            widths = _detail_widths(headers, rows, self.width, result)
+            self.row(headers, widths, heading=True)
+            print("  ".join("─" * size for size in widths))
         for values in rows:
             if table["id"] == "actions":
                 values = list(values)
@@ -198,6 +198,9 @@ class _Terminal:
                 values = list(values)
                 column = headers.index("HTTP/2")
                 values[column] = (values[column], web_tone(values[column]))
+            elif result is not None:
+                values = list(values)
+                values[result] = (values[result], _revocation_tone(values[result], method=True))
             elif table["id"] in (
                 "routes",
                 "baseline",
@@ -209,8 +212,18 @@ class _Terminal:
                 "identity",
                 "probes",
             ):
-                values = [self.detail_cell(v, i, table["id"]) for i, v in enumerate(values)]
-            self.row(values, widths, markers=table["id"] == "actions")
+                values = [
+                    (v, _revocation_tone(v))
+                    if headers[i] == "Revocation"
+                    else self.detail_cell(v, i, table["id"])
+                    for i, v in enumerate(values)
+                ]
+            if narrow:
+                print("─" * self.width)
+                for name, value in zip(headers, values):
+                    self.row([name, value], widths, markers=markers)
+            else:
+                self.row(values, widths, markers=markers)
 
     @staticmethod
     def detail_cell(value, index, table):
@@ -299,6 +312,8 @@ def _overview_layout(rows, width, pq, baseline):
     groups = []
     if baseline:
         groups.append([field("tls_baseline", "TLS baseline")])
+    if any(row.get("revocation_checked") for row in rows):
+        groups.append([field("revocation", "Revocation")])
     if pq:
         groups += [
             [
@@ -376,15 +391,19 @@ def _overview_layout(rows, width, pq, baseline):
     return layout, 2
 
 
-def _detail_widths(headers, rows, width):
+def _detail_widths(headers, rows, width, marker_column=None):
     """Distribute the available width evenly, capping each column at its content."""
-    desired = [max(len(title), max(len(row[i]) for row in rows)) for i, title in enumerate(headers)]
+    measured = [
+        max(len(row[i]) for row in rows) + (2 if i == marker_column else 0)
+        for i in range(len(headers))
+    ]
+    desired = [max(len(title), measured[i]) for i, title in enumerate(headers)]
     desired[0] = min(desired[0], max(4, width // 9))
     remaining = width - 2 * (len(headers) - 1)
     # Wrap headings first. This keeps full hostnames and IP addresses together.
     if sum(desired) > remaining:
         for i in sorted(range(len(headers)), key=lambda i: len(headers[i]), reverse=True):
-            minimum = max(max(map(len, headers[i].split())), max(len(r[i]) for r in rows))
+            minimum = max(max(map(len, headers[i].split())), measured[i])
             if minimum < desired[i]:
                 desired[i] = max(minimum, desired[i] - (sum(desired) - remaining))
             if sum(desired) <= remaining:

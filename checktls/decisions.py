@@ -289,8 +289,8 @@ def action_advice(issue, record, info):
         return action, "Check Both in routes on every address."
     if code == "REVOCATION":
         return (
-            "Check the issuer response and access to its revocation service from this scanner.",
-            "Confirm the status in validity.",
+            issue["action"],
+            "Check each method and its update times in revocation.",
         )
     if code == "RENEW_SOON":
         return (

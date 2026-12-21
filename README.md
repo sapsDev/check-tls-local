@@ -9,7 +9,7 @@ Check Transport Layer Security (TLS) and Secure Shell (SSH) services from a term
 Use Python 3.9 or newer. Run the demo from the repository directory, then check the local TLS client. Both commands work without contacting a server.
 
 ```sh
-python3 check_tls_local.py --demo --tables actions,alpn,routes,layers,alerts
+python3 check_tls_local.py --demo --tables actions,alpn,revocation,routes,layers,alerts
 python3 check_tls_local.py --check-tools --services https --test-without-p256
 ```
 
@@ -59,6 +59,26 @@ python3 check_tls_local.py --services https --pqc off --tables alpn server.examp
 
 By default, **No** is informational. To enforce a policy on each tested web address, choose one flag. `--require-http2` accepts either successful offer. `--forbid-http2` fails on any `h2` selection, even with broken SETTINGS. Both policies fail with exit 1 on missing or inconclusive evidence. Other baseline and PQ requirements still apply.
 
+## Check certificate revocation
+
+Run the TLS baseline and compare all three methods for the server certificate. The default check may contact the certificate issuer. See [network access](docs/setup.md#network-access) before scanning.
+
+```sh
+python3 check_tls_local.py --services https --pqc off --tables validity,revocation,actions server.example.org
+```
+
+The overview shows one **Revocation** result per hostname and port. In the detail table, **Published / sent** shows whether the certificate lists a supported URL or the server sent a response. **Result** shows what the scanner could verify.
+
+| Method | What the scanner checks | What Good means |
+|---|---|---|
+| OCSP stapling | Did the server include an Online Certificate Status Protocol (OCSP) response in its TLS handshake? | The signed response is current and reports this certificate as good. |
+| Direct OCSP | What does the responder listed in the certificate report? | The scanner verified a current good response for this certificate. |
+| CRL | The scanner downloads a certificate revocation list (CRL) from a listed distribution point. | The certificate's serial number is absent from a verified, current list covering it. |
+
+An absent staple is informational. Some issuers publish just one method. Either OCSP or a CRL can establish **Good**. Any verified **Revoked** result takes priority and fails the baseline. Replace the certificate immediately and investigate the cause.
+
+The default `--revocation soft` flags inconclusive evidence for review. A failure on one published method can merit review even when another confirms **Good**. Use `--revocation hard` to require at least one verified good result, or `--revocation off` to skip these checks. [Troubleshoot revocation](docs/setup.md#troubleshoot-certificate-revocation) if a published method fails.
+
 ## Read the overview
 
 Rows sharing a service number refer to the same hostname and port. Compare their addresses. **Protocol**, **Negotiated key exchange** and **Server identity** describe the automatic connection. The outcome depends on both peers. A browser or your regular SSH client may choose differently.
@@ -96,7 +116,7 @@ python3 check_tls_local.py --from-json run.json --tables routes,layers,pq,groups
 python3 check_tls_local.py --from-json run.json --tables alerts,probes,findings
 ```
 
-Replay accepts JSON from 2.6.0 through 2.10.0. It preserves the scan time, priorities and exit code. Older **PLAN** labels appear as **REVIEW**. Reports before 2.10.0 need a fresh scan for ALPN and HTTP/2 evidence.
+Replay accepts JSON from 2.6.0 through 2.11.0. It preserves the scan time, priorities and exit code. Older **PLAN** labels appear as **REVIEW**. Reports before 2.10.0 need a fresh scan for ALPN and HTTP/2 evidence. Reports through 2.10.0 retain their original revocation verdict. Replay never infers separate method results from that verdict.
 
 | Select with `--tables` | What to look for |
 |---|---|
@@ -106,13 +126,14 @@ Replay accepts JSON from 2.6.0 through 2.10.0. It preserves the scan time, prior
 | `alpn` (alias `http2`) | Protocols offered and selected, TLS version, HTTP/2 SETTINGS and HTTP response per attempt |
 | `pq`, `groups`, `ssh-groups` | Successful and verified exchanges, results per TLS or SSH group |
 | `p256` | TLS 1.2 and 1.3 separately, SSH, signing keys and hybrid groups |
-| `validity`, `cert` | Dates, renewal, revocation, issuer and certificate path |
+| `validity`, `cert` | Dates, renewal, overall revocation status, issuer and certificate path |
+| `revocation` | OCSP stapling, direct OCSP and CRL results, update times and diagnostics. The aliases `ocsp`, `crl` and `stapling` open the same comparison. |
 | `identity`, `ssh` | Server signature, identity checks and SSH host keys |
 | `alerts`, `probes`, `findings` | TLS alerts by test, individual attempts and diagnostics |
 
 In `pq`, **1/6** means one of six extra single-group trials negotiated the requested group. The automatic, signature and restricted tests are separate. In `alerts`, **40** means the handshake failed without identifying the exact cause. **70** means the peer rejected the protocol version. See [RFC 8446, section 6.2](https://www.rfc-editor.org/rfc/rfc8446.html#section-6.2).
 
-Use `--list-tables` for all 18 names. By default the scanner shows selected details for services needing attention. `--details all` shows all applicable tables and services. Explicit `--tables` selections include every service unless you add `--details errors`. `--details none` keeps the overview. Display options never start extra tests.
+Use `--list-tables` for all 19 names. By default the scanner shows selected details for services needing attention. `--details all` shows all applicable tables and services. Explicit `--tables` selections include every service unless you add `--details errors`. `--details none` keeps the overview. Display options never start extra tests.
 
 Terminal width is detected automatically. Set `--width 244` for a wide saved listing. Use `--palette light` for a bright terminal or `--no-color` for plain text.
 
@@ -128,5 +149,7 @@ The default `--pqc require --pqc-policy nist` requires an ML-KEM exchange on eac
 | 130 | Interrupted at the keyboard. |
 
 In JSON, read `alpn` and `http2` in `admin.endpoints` for each address. `admin.services[].http2_policy_met` records the service decision or `null` when no HTTP/2 policy applies. See `results[].local.web` for each offer and response by IP.
+
+For each TLS service, `results[].local.revocation.status` holds the combined verdict. Inspect `results[].local.revocation.checks` for the individual observations.
 
 For exchange requirements, inspect `admin.endpoints`. `pq_policy_met` records a qualifying exchange. `pq_policy_verified` additionally requires verified identity on that exchange. For TLS, require `combined_works` or `combined_auto` to equal `Yes` if both goals are mandatory. `--test-without-p256` adds evidence without requiring a positive result. See `admin.services` for aggregate results and `pqc.results` for individual attempts. Keep real inventories, reports and keys outside the repository.

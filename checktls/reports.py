@@ -14,11 +14,12 @@ from .assessment import (
 )
 from .html_report import write_admin_html
 from .model import serialise_result
+from .revocation import restore_revocation
 from .runtime import plain_text, save_private_report
 from .tables import detail_tables
 from .terminal import print_security_report
 
-REPLAY_VERSIONS = ("2.6.0", "2.6.1", "2.7.0", "2.8.0", "2.8.1", "2.9.0", SCRIPT_VERSION)
+REPLAY_VERSIONS = ("2.6.0", "2.6.1", "2.7.0", "2.8.0", "2.8.1", "2.9.0", "2.10.0", SCRIPT_VERSION)
 
 
 def show_saved_report(args, parser):
@@ -87,6 +88,7 @@ def show_saved_report(args, parser):
                         addresses=local_result.get("addresses", []),
                         http_detected=local_result.get("http_detected"),
                         web=local_result.get("web", {}),
+                        revocation=restore_revocation(local_result.get("revocation")),
                     ),
                     passed=item.get("passed"),
                     failures=item.get("failures", []),

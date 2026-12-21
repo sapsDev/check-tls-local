@@ -277,7 +277,7 @@ def main(argv=None):
         if args.require_ready or args.test_without_p256:
             parser.error("--list-tables cannot run local or remote checks")
         print(
-            "DETAIL TABLES · Select with --tables baseline,alpn,pq,groups,p256,cert or --tables all"
+            "DETAIL TABLES · Select with --tables baseline,alpn,pq,groups,p256,cert,revocation or --tables all"
         )
         for key, (label, explanation, _) in TABLE_CATALOG.items():
             print(f"  {key:10}  {label} · {explanation}")

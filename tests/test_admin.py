@@ -270,7 +270,7 @@ class Reports(unittest.TestCase):
         self.a.tables = list(tables.TABLE_CATALOG)
         self.a.details = "all"
         rep = assessment.build_admin_report(self.baseline, self.r, self.a, [])
-        self.assertEqual(len(rep["tables"]), 18)
+        self.assertEqual(len(rep["tables"]), 19)
         for page in rep["tables"]:
             self.assertTrue(page["rows"])
             for row in page["rows"]:
@@ -279,7 +279,7 @@ class Reports(unittest.TestCase):
             f = Path(directory) / "test.html"
             html_report.write_admin_html(f, rep)
             src = f.read_text(encoding="utf-8")
-            self.assertEqual(src.count("<table "), 19)
+            self.assertEqual(src.count("<table "), 20)
             self.assertFalse(
                 set(re.findall('href="#([^"]+)"', src)) - set(re.findall('id="([^"]+)"', src))
             )
@@ -336,7 +336,8 @@ class Reports(unittest.TestCase):
         self.a.details = "all"
         rep = assessment.build_admin_report(self.baseline, [], self.a, [])
         self.assertEqual(
-            [v["id"] for v in rep["tables"]], ["baseline", "alpn", "names", "validity", "tls"]
+            [v["id"] for v in rep["tables"]],
+            ["baseline", "alpn", "names", "validity", "revocation", "tls"],
         )
         self.assertNotIn("PQ policy", rep["policy"])
 

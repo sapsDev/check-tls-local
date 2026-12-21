@@ -80,6 +80,36 @@ The scanner checks the negotiated group, signature, server key and independently
 
 For SSH, pass a previously verified `--pqc-known-hosts FILE`. The scanner uses an isolated SSH configuration and sends no passwords or private keys. Without the file, identity remains unverified. Verify a changed fingerprint independently before editing the file. SSH key exchange and host key evidence appear in `--tables ssh-groups,p256,ssh`. The TLS path test does not apply to SSH.
 
+## Troubleshoot certificate revocation
+
+Use `--tables revocation,validity,actions` to compare the evidence for one hostname and port. The scanner requests a stapled response in the OpenSSL handshake. It checks the server's own certificate (the leaf) against the certificate Python verified for this hostname. If the two differ, inspect the TLS terminators and certificate selection before retrying. The result only covers that leaf.
+
+| Observation | What to do |
+|---|---|
+| No staple, direct OCSP good, no CRL URL | The responder confirmed the status. Check the TLS server's stapling settings if your deployment requires stapling. |
+| No staple, no OCSP URL, CRL good | The list covers the certificate. No OCSP responder is advertised. |
+| OCSP returned unknown | Confirm that the responder covers this issuer and serial number. |
+| A published method is unavailable | Check the URL, scanner connectivity, issuer chain, clock and update times. A failed download or invalid signature leaves that method inconclusive. |
+
+**This update** and **Next update** describe the signed status information in UTC. Check certificate expiry separately in `validity`. The scanner verifies the signature and certificate match for both stapled and direct OCSP responses. It allows five minutes of clock skew. When an OCSP response omits `nextUpdate`, it accepts up to 24 hours since `thisUpdate`. A CRL must have a current validity window with `nextUpdate`.
+
+To inspect a saved leaf certificate, use the OpenSSL executable shown by `--check-tools`. On OpenSSL 3.5.10, combining `-ocsp_uri -ext crlDistributionPoints` can suppress the OCSP URL. Run the queries separately.
+
+```sh
+openssl x509 -in leaf.pem -noout -ocsp_uri
+openssl x509 -in leaf.pem -noout -ext authorityInfoAccess
+openssl x509 -in leaf.pem -noout -ext crlDistributionPoints
+```
+
+In Authority Information Access, `CA Issuers` points to the issuer certificate. Only `OCSP` identifies a status responder. For a separate look at stapling on a Unix host, replace the example hostname and run the following command.
+
+```sh
+host=server.example.org
+openssl s_client -connect "$host:443" -servername "$host" -status </dev/null
+```
+
+The line `OCSP response: no response sent` describes only that handshake. The scanner reports absence separately and does not enforce TLS Feature (Must-Staple) requirements. A printed response still needs verification. The scanner reads the staple from the TLS 1.2 certificate status message or the TLS 1.3 leaf certificate entry.
+
 ## Network access
 
 | Mode | External activity |
@@ -90,7 +120,7 @@ For SSH, pass a previously verified `--pqc-known-hosts FILE`. The scanner uses a
 | Default | Also checks reachability, service identity, validity dates and revocation for TLS. Web checks add up to two TLS connections per address and may send `HEAD /` on each. |
 | `--tls-scan rating` or `full` | Adds testssl.sh. The managed mode uses Git to download or update executable code. A full scan can make many connections. |
 
-If an issuer provides an Online Certificate Status Protocol (OCSP) responder, a revocation query can disclose the issuer and certificate serial number. The scanner may also download the issuer certificate or a certificate revocation list. Disable issuer requests with `--revocation off`. Use `--revocation hard` when an unknown result should fail the baseline.
+With `--revocation soft` (default) or `hard`, the scanner checks published HTTP(S) sources even when the server supplies a staple. A direct OCSP query can disclose the issuer and certificate serial number to the responder. The scanner may also download the issuer certificate or a CRL. These requests require a match with the leaf verified by Python. Use `--revocation off` to skip the scanner's stapling check and issuer requests. External tools such as testssl.sh have their own network behavior.
 
 For controlled grading, select a trusted local copy with `--testssl /path/to/testssl.sh`. This enables rating and avoids managed downloads. Grading requires a suitable Unix shell and external utilities. For Windows grading run the whole tool inside Windows Subsystem for Linux (WSL). On Solaris, verify the external script and shell dependencies separately. The core scanner does not require Bash or Git.
 
@@ -105,6 +135,8 @@ Reports can contain sensitive hostnames and diagnostics. Save them in a private 
 
 ## Technical references
 
+- [OCSP status times, RFC 6960 §2.4](https://www.rfc-editor.org/rfc/rfc6960.html#section-2.4) and [CRL distribution points, RFC 5280 §4.2.1.13](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.13)
+- [TLS 1.2 stapling, RFC 6066 §8](https://www.rfc-editor.org/rfc/rfc6066.html#section-8) and [TLS 1.3 certificate extensions, RFC 8446 §4.4.2.1](https://www.rfc-editor.org/rfc/rfc8446.html#section-4.4.2.1)
 - [ALPN protocol selection, RFC 7301 §3.2](https://www.rfc-editor.org/rfc/rfc7301.html#section-3.2)
 - [Starting HTTP/2 over TLS, RFC 9113 §3.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.2) and [the connection preface, §3.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.4)
 - [OpenSSL group selection](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/)

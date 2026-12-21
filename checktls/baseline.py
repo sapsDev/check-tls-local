@@ -13,16 +13,15 @@ from .model import (
     REVOCATION_GOOD,
     REVOCATION_OFF,
     REVOCATION_REVOKED,
-    REVOCATION_UNAVAILABLE,
     SECURITY_SEVERITY_ORDER,
     HostResult,
     LocalResult,
     RevocationCache,
-    RevocationResult,
     TestsslResult,
     grade_meets_minimum,
     severity_at_least,
 )
+from .revocation import skipped_revocation
 from .runtime import ping_check, resolve_addresses, resolve_cname, tcp_check
 from .web import probe_web
 
@@ -44,10 +43,7 @@ def check_local(
     client = CertificateClient(openssl)
     result = LocalResult(host=host, port=port)
     if revocation_mode != "off":
-        result.revocation = RevocationResult(
-            status=REVOCATION_UNAVAILABLE,
-            details=["the server certificate was not available for a revocation check"],
-        )
+        result.revocation = skipped_revocation("No server certificate available")
     result.cname = resolve_cname(host)
     result.ping = ping_check(host) if do_ping else False
 
@@ -63,10 +59,14 @@ def check_local(
         result.errors.append(f"TCP connection to port {port} failed")
         return result
 
+    peer = host
+    trusted_leaf = None
     try:
         context = ssl.create_default_context()
         with socket.create_connection((host, port), timeout=timeout) as raw_socket:
             with context.wrap_socket(raw_socket, server_hostname=host) as tls_socket:
+                peer = tls_socket.getpeername()[0]
+                trusted_leaf = tls_socket.getpeercert(binary_form=True)
                 result.verified = True
                 result.tls_version = tls_socket.version() or "-"
                 cipher = tls_socket.cipher()
@@ -77,9 +77,11 @@ def check_local(
         result.errors.append(f"TLS handshake failed: {exc}")
 
     try:
-        pem_chain = client.fetch_pem_certificates(
+        pem_chain, staple = client.fetch_peer(
             host,
+            peer,
             port,
+            status=revocation_mode != "off",
             timeout=max(10, timeout * 2),
         )
         certificate = client.parse_certificate(pem_chain[0])
@@ -99,13 +101,25 @@ def check_local(
         if not result.date_valid:
             result.errors.append("certificate is not currently valid")
 
-        if revocation_mode != "off" and result.verified:
-            result.revocation = client.check_revocation(
-                pem_chain,
-                timeout=revocation_timeout,
-                max_download_bytes=revocation_max_download_bytes,
-                cache=revocation_cache,
-            )
+        if revocation_mode != "off":
+            blocked = ""
+            if not trusted_leaf:
+                blocked = "Server identity not verified. No issuer requests sent."
+            elif ssl.PEM_cert_to_DER_cert(pem_chain[0]) != trusted_leaf:
+                blocked = (
+                    "Python and OpenSSL received different certificates. No issuer requests sent."
+                )
+            try:
+                result.revocation = client.check_revocation(
+                    pem_chain,
+                    staple=staple,
+                    blocked=blocked,
+                    timeout=revocation_timeout,
+                    max_download_bytes=revocation_max_download_bytes,
+                    cache=revocation_cache,
+                )
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                result.revocation = skipped_revocation(f"Revocation check unavailable: {exc}")
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         result.errors.append(str(exc))
 

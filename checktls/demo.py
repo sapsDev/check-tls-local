@@ -7,6 +7,32 @@ from .probes import pq_category
 from .web import H2_ONLY, NORMAL
 
 
+def _demo_revocation(index):
+    """Two single-method profiles and a service with a stapled response."""
+    checks = {}
+    for method, uri, enabled in (
+        ("stapling", None, index == 1),
+        ("ocsp", "https://ocsp.example/", index != 2),
+        ("crl", "https://ca.example/list.crl", index == 2),
+    ):
+        if enabled:
+            item = RevocationResult(
+                status="GOOD",
+                uri=uri,
+                available=True,
+                this_update="2026-12-20 18:00:00 UTC",
+                next_update="2026-12-23 18:00:00 UTC",
+            )
+        elif method == "stapling":
+            item = RevocationResult(
+                status="ABSENT", available=False, details=["No stapled OCSP response sent"]
+            )
+        else:
+            item = RevocationResult(status="NOT_PROVIDED", available=False)
+        checks[method] = [item]
+    return RevocationResult(status="GOOD", checks=checks)
+
+
 def example_report(args):
     """Synthetic fixtures run through the actual decision logic. No network or clients."""
 
@@ -146,7 +172,9 @@ def example_report(args):
             not_before="2026-11-20",
             not_after="2027-02-18",
             days_left=64,
-            revocation=RevocationResult(status="GOOD"),
+            revocation=_demo_revocation(len(baseline))
+            if args.revocation != "off"
+            else RevocationResult(),
         )
         if r["port"] == 443 and not args.no_http and args.http_mode != "no":
             local_result.web[r["address"]] = (

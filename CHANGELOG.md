@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.11.0 · December 21, 2026
+
+- Compare OCSP stapling, direct OCSP and certificate revocation lists in `--tables revocation`. Terminal and HTML reports distinguish source availability from verified results. Offline JSON review preserves earlier verdicts.
+- Check the server certificate against the verified leaf before issuer requests. Validate signed status information and its update times. A verified revocation overrides a good result from another source.
+- Keep OCSP and CRL discovery separate and check Authority Information Access if OpenSSL omits the OCSP URL. Add regression tests for certificates that publish either, both or neither method.
+
 ## 2.10.0 · December 21, 2026
 
 - Show the first ALPN selection and confirmed HTTP/2 support separately for each HTTPS address and port. The new `alpn` detail table (alias `http2`) shows each offer, selection, initial SETTINGS check and HTTP response in terminal, HTML and offline JSON review.

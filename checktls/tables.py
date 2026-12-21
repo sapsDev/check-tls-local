@@ -7,6 +7,7 @@ from .evidence import certificate_rows, probe_rows, report_short_error
 from .exchange import exchange_view, group_result, p256_version, protocol_used
 from .model import KNOWN_SEVERITIES
 from .probes import SSH_PQ_KEX, TLS_PQ_GROUPS
+from .revocation import revocation_rows
 from .runtime import plain_text
 from .web import web_rows
 
@@ -131,6 +132,20 @@ TABLE_CATALOG = {
             "Issuer",
         ],
     ),
+    "revocation": (
+        "Certificate revocation by method",
+        "One server certificate per hostname and port. Published / sent shows whether the certificate lists a URL or the server sent a staple. "
+        "Result reflects verification. A missing method is neutral. Times are UTC. See validity for the combined status.",
+        SERVICE
+        + [
+            "Method",
+            "Published / sent",
+            "Result",
+            "This update",
+            "Next update",
+            "Source / details",
+        ],
+    ),
     "cert": (
         "Certificate chain",
         "Verified = locally validated path. Sent = additional certificate supplied by the server. See validity for dates.",
@@ -186,6 +201,9 @@ TABLE_CATALOG = {
     ),
 }
 TABLE_ALIASES = dict(
+    ocsp="revocation",
+    crl="revocation",
+    stapling="revocation",
     http2="alpn",
     h2="alpn",
     chain="cert",
@@ -412,6 +430,7 @@ def detail_tables(services, results, pq_results, args):
             "pq",
             "p256",
             "validity",
+            "revocation",
             "ssh",
             "alerts",
             "findings",
@@ -477,6 +496,11 @@ def detail_tables(services, results, pq_results, args):
                 ", ".join(loc.sans) or "–",
             )
             append("validity", num, *target, *validity)
+            if "revocation" in data and (
+                not loc.revocation or loc.revocation.status != "OFF" or "revocation" in args.tables
+            ):
+                for cells in revocation_rows(loc.revocation):
+                    append("revocation", num, *target, *cells)
             append(
                 "tls",
                 num,

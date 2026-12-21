@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="LIST",
         action="append",
         default=[],
-        help="Show detail tables in the given order, such as baseline,alpn,pq,groups,p256,cert. Repeat as needed. Selected tables include all services by default.",
+        help="Show detail tables in the given order, such as baseline,alpn,pq,groups,p256,cert,revocation. Repeat as needed. Selected tables include all services by default.",
     )
     group.add_argument(
         "--sort",
@@ -281,7 +281,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("off", "soft", "hard"),
         default="soft",
         help=(
-            "Check for revoked certificates. soft allows an unknown status, hard requires confirmation, and off skips requests to the issuer."
+            "Check stapled OCSP, direct OCSP and CRLs. soft flags incomplete evidence (default). "
+            "hard requires at least one verified good result. A verified revocation always fails. "
+            "off skips all three checks."
         ),
     )
     group.add_argument(

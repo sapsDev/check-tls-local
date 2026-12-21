@@ -48,6 +48,12 @@ class RevocationResult:
     details: list[str] = field(default_factory=list)
     revocation_time: str | None = None
     revocation_reason: str | None = None
+    this_update: str | None = None
+    next_update: str | None = None
+    # The aggregate keeps one or more observations per method, including skipped methods.
+    checks: dict[str, list[RevocationResult]] = field(default_factory=dict)
+    available: bool | None = None
+    uri: str | None = None
 
 
 @dataclass

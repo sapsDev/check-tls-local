@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -24,7 +25,9 @@ from .model import (
     RevocationCache,
     RevocationResult,
 )
+from .revocation_checks import check_crl, check_ocsp
 from .runtime import run_command
+from .stapling import read_staple
 
 
 def parse_openssl_time(value: str) -> datetime:
@@ -41,11 +44,27 @@ def unique_http_uris(values: Iterable[str]) -> list[str]:
     seen: set[str] = set()
     for value in values:
         uri = value.strip()
-        scheme = urllib.parse.urlparse(uri).scheme.lower()
-        if scheme not in {"http", "https"} or uri in seen:
+        try:
+            target = urllib.parse.urlsplit(uri)
+            if not target.hostname or target.username is not None or target.port == 0:
+                continue
+        except ValueError:
+            continue
+        if (
+            target.scheme not in {"http", "https"}
+            or uri in seen
+            or re.search(r"[\x00-\x20\x7f]", uri)
+        ):
             continue
         seen.add(uri)
         uris.append(uri)
+    return uris
+
+
+def _published(values: list[str], method: str) -> list[str]:
+    uris = unique_http_uris(values)
+    if values and not uris:
+        raise RuntimeError(f"No supported HTTP(S) {method} address in this certificate")
     return uris
 
 
@@ -96,11 +115,20 @@ def download_url(
         raise RuntimeError("download timed out") from exc
 
 
-def concise_command_error(result: subprocess.CompletedProcess[str]) -> str:
-    lines = [
-        line.strip() for line in (result.stderr + "\n" + result.stdout).splitlines() if line.strip()
-    ]
-    return lines[-1] if lines else f"OpenSSL exited with status {result.returncode}"
+@lru_cache(maxsize=16)
+def _status_options(executable):
+    """Older OpenSSL builds may support -status but lack message capture."""
+    try:
+        result = run_command([executable, "s_client", "-help"], timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    help_text = result.stdout + result.stderr
+    if "-status" not in help_text or "-msgfile" not in help_text:
+        return []
+    options = ["-status", "-msg"]
+    if "-no_rx_cert_comp" in help_text:
+        options.append("-no_rx_cert_comp")
+    return options
 
 
 def combine_revocation_results(
@@ -111,6 +139,7 @@ def combine_revocation_results(
         REVOCATION_GOOD,
         REVOCATION_UNKNOWN,
         REVOCATION_UNAVAILABLE,
+        REVOCATION_NOT_PROVIDED,
     )
     status = next(
         (
@@ -144,17 +173,56 @@ class CertificateClient:
     executable: str
 
     def fetch_pem_certificates(self, host: str, port: int, *, timeout: int) -> list[str]:
+        """Return the certificate chain alone for callers that skip revocation."""
+        chain, _ = self.fetch_peer(host, host, port, timeout=timeout, status=False)
+        return chain
+
+    def fetch_peer(
+        self, host: str, address: str, port: int, *, timeout: int, status: bool
+    ) -> tuple[list[str], tuple[str, bytes | None, str]]:
+        """Return the sent chain and optional OCSP response from one TLS handshake."""
         command = [
             self.executable,
             "s_client",
             "-connect",
-            f"[{host}]:{port}" if ":" in host else f"{host}:{port}",
+            f"[{address}]:{port}" if ":" in address else f"{address}:{port}",
             "-servername",
             host,
             "-showcerts",
         ]
+        staple = ("OFF", None, "")
+        options = _status_options(self.executable) if status else []
         try:
-            result = run_command(command, timeout=timeout, input_text="\n")
+            if options:
+                # s_client output and the trace may contain session material. Never log them.
+                with tempfile.TemporaryDirectory(prefix="check-tls-peer-") as directory:
+                    trace = Path(directory) / "handshake"
+                    result = run_command(
+                        [*command, *options, "-msgfile", str(trace)], timeout=timeout
+                    )
+                    if result.returncode == 0:
+                        staple = read_staple(trace, result.stdout)
+                    else:
+                        staple = (
+                            "UNAVAILABLE",
+                            None,
+                            "OpenSSL did not complete the stapling check",
+                        )
+                    if "-----BEGIN CERTIFICATE-----" not in result.stdout:
+                        result = run_command(command, timeout=timeout)
+                        staple = (
+                            "UNAVAILABLE",
+                            None,
+                            "Only a handshake without a status request succeeded",
+                        )
+            else:
+                result = run_command(command, timeout=timeout)
+                if status:
+                    staple = (
+                        "UNAVAILABLE",
+                        None,
+                        "This OpenSSL client cannot record a stapled response",
+                    )
         except FileNotFoundError as exc:
             raise RuntimeError("openssl is not installed") from exc
         except subprocess.TimeoutExpired as exc:
@@ -165,10 +233,8 @@ class CertificateClient:
             result.stdout,
         )
         if not certificates:
-            details = result.stderr.strip().splitlines()
-            suffix = f": {details[-1]}" if details else ""
-            raise RuntimeError(f"no certificate received{suffix}")
-        return certificates
+            raise RuntimeError("OpenSSL received no server certificate")
+        return certificates, staple
 
     def parse_certificate(self, pem: str, *, timeout: int = 5) -> dict[str, Any]:
         command = [
@@ -250,20 +316,21 @@ class CertificateClient:
             raise RuntimeError("openssl x509 timed out") from exc
 
     def extract_ocsp_uris(self, pem: str, *, timeout: int) -> list[str]:
+        # OpenSSL 3.5.10 can suppress -ocsp_uri in combination with -ext.
+        # Query it independently, then fall back to the OCSP access method only.
         result = self.openssl_x509(pem, ["-ocsp_uri"], timeout=timeout)
-        if result.returncode != 0:
-            return []
-        return unique_http_uris(result.stdout.splitlines())
+        if result.returncode == 0 and result.stdout.strip():
+            return _published(result.stdout.splitlines(), "OCSP")
+        aia = self.openssl_x509(pem, ["-ext", "authorityInfoAccess"], timeout=timeout)
+        if aia.returncode:
+            raise RuntimeError("OpenSSL could not read OCSP access information")
+        return _published(re.findall(r"(?mi)^\s*OCSP\s*-\s*URI:([^\s,]+)", aia.stdout), "OCSP")
 
     def extract_crl_uris(self, pem: str, *, timeout: int) -> list[str]:
-        result = self.openssl_x509(
-            pem,
-            ["-ext", "crlDistributionPoints"],
-            timeout=timeout,
-        )
-        if result.returncode != 0:
-            return []
-        return unique_http_uris(re.findall(r"URI:([^\s,]+)", result.stdout))
+        result = self.openssl_x509(pem, ["-ext", "crlDistributionPoints"], timeout=timeout)
+        if result.returncode:
+            raise RuntimeError("OpenSSL could not read CRL distribution points")
+        return _published(re.findall(r"URI:([^\s,]+)", result.stdout), "CRL")
 
     def extract_ca_issuer_uris(self, pem: str, *, timeout: int) -> list[str]:
         result = self.openssl_x509(
@@ -366,102 +433,10 @@ class CertificateClient:
                 if self.certificate_is_issued_by(leaf_path, candidate, timeout=timeout):
                     return candidate, details
                 details.append(f"issuer {uri}: certificate does not issue the server certificate")
-            except RuntimeError as exc:
+            except (RuntimeError, OSError, ValueError) as exc:
                 details.append(f"issuer {uri}: {exc}")
 
         return None, details
-
-    def check_ocsp(
-        self,
-        leaf_path: Path,
-        issuer_path: Path,
-        uri: str,
-        *,
-        timeout: int,
-    ) -> RevocationResult:
-        source = f"OCSP {uri}"
-        command = [
-            self.executable,
-            "ocsp",
-            "-issuer",
-            str(issuer_path),
-            "-cert",
-            str(leaf_path),
-            "-url",
-            uri,
-            "-CAfile",
-            str(issuer_path),
-            "-partial_chain",
-            "-no_nonce",
-            "-validity_period",
-            "300",
-            "-status_age",
-            "86400",
-            "-timeout",
-            str(timeout),
-        ]
-        try:
-            result = run_command(command, timeout=timeout + 5)
-        except FileNotFoundError:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=["openssl is not installed"],
-            )
-        except subprocess.TimeoutExpired:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=["OCSP query timed out"],
-            )
-        except OSError as exc:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=[f"OCSP query failed: {exc}"],
-            )
-
-        output = result.stdout + "\n" + result.stderr
-        verified = "response verify ok" in output.lower()
-        status_match = re.search(
-            r"(?mi)^[^:\r\n]+:\s*(good|revoked|unknown)\s*$",
-            output,
-        )
-        if not verified:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=[f"OCSP response could not be verified: {concise_command_error(result)}"],
-            )
-        if not status_match:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=[
-                    "OCSP response contained no certificate status: "
-                    f"{concise_command_error(result)}"
-                ],
-            )
-
-        status_text = status_match.group(1).lower()
-        if status_text == "good":
-            return RevocationResult(status=REVOCATION_GOOD, sources=[source])
-        if status_text == "unknown":
-            return RevocationResult(
-                status=REVOCATION_UNKNOWN,
-                sources=[source],
-                details=["the OCSP responder returned 'unknown'"],
-            )
-
-        time_match = re.search(r"(?mi)^\s*Revocation Time:\s*(.+?)\s*$", output)
-        reason_match = re.search(r"(?mi)^\s*Reason:\s*(.+?)\s*$", output)
-        return RevocationResult(
-            status=REVOCATION_REVOKED,
-            sources=[source],
-            details=["the issuing CA reports the certificate as revoked"],
-            revocation_time=time_match.group(1).strip() if time_match else None,
-            revocation_reason=reason_match.group(1).strip() if reason_match else None,
-        )
 
     def write_crl(self, payload: bytes, output_path: Path, *, timeout: int) -> bool:
         raw_path = output_path.with_suffix(".download")
@@ -486,86 +461,6 @@ class CertificateClient:
             return False
         return result.returncode == 0
 
-    def check_crl(
-        self,
-        leaf_path: Path,
-        issuer_path: Path,
-        uri: str,
-        crl_path: Path,
-        *,
-        timeout: int,
-        max_download_bytes: int,
-        cache: RevocationCache,
-    ) -> RevocationResult:
-        source = f"CRL {uri}"
-        try:
-            payload = download_url(
-                uri,
-                timeout=timeout,
-                max_bytes=max_download_bytes,
-                cache=cache,
-            )
-        except RuntimeError as exc:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=[f"CRL download failed: {exc}"],
-            )
-
-        if not self.write_crl(payload, crl_path, timeout=timeout):
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=["downloaded data is not a supported DER/PEM CRL"],
-            )
-
-        command = [
-            self.executable,
-            "verify",
-            "-crl_check",
-            "-partial_chain",
-            "-trusted",
-            str(issuer_path),
-            "-CRLfile",
-            str(crl_path),
-            str(leaf_path),
-        ]
-        try:
-            result = run_command(command, timeout=timeout)
-        except FileNotFoundError:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=["openssl is not installed"],
-            )
-        except subprocess.TimeoutExpired:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=["CRL verification timed out"],
-            )
-        except OSError as exc:
-            return RevocationResult(
-                status=REVOCATION_UNAVAILABLE,
-                sources=[source],
-                details=[f"CRL verification failed: {exc}"],
-            )
-
-        output = result.stdout + "\n" + result.stderr
-        if "certificate revoked" in output.lower():
-            return RevocationResult(
-                status=REVOCATION_REVOKED,
-                sources=[source],
-                details=["the certificate serial number is present in the CA's signed CRL"],
-            )
-        if result.returncode == 0:
-            return RevocationResult(status=REVOCATION_GOOD, sources=[source])
-        return RevocationResult(
-            status=REVOCATION_UNAVAILABLE,
-            sources=[source],
-            details=[f"CRL could not be validated: {concise_command_error(result)}"],
-        )
-
     def check_revocation(
         self,
         pem_chain: list[str],
@@ -573,79 +468,99 @@ class CertificateClient:
         timeout: int,
         max_download_bytes: int,
         cache: RevocationCache,
+        staple: tuple[str, bytes | None, str] = ("UNAVAILABLE", None, "Stapling was not measured"),
+        blocked: str = "",
     ) -> RevocationResult:
+        """Collect independent methods. No issuer traffic before authenticating the leaf."""
         leaf = pem_chain[0]
-        crl_uris = self.extract_crl_uris(leaf, timeout=timeout)
-        ocsp_uris = self.extract_ocsp_uris(leaf, timeout=timeout)
-        if not crl_uris and not ocsp_uris:
-            return RevocationResult(
-                status=REVOCATION_NOT_PROVIDED,
-                details=[
-                    "the certificate contains neither a supported HTTP(S) CRL nor an OCSP URI"
-                ],
-            )
-
-        with tempfile.TemporaryDirectory(prefix="check-tls-revocation-") as directory:
-            temp_path = Path(directory)
-            leaf_path = temp_path / "leaf.pem"
-            leaf_path.write_text(leaf, encoding="ascii")
-            issuer_path, issuer_details = self.find_issuer_certificate(
-                pem_chain,
-                leaf_path,
-                temp_path,
-                timeout=timeout,
-                max_download_bytes=max_download_bytes,
-                cache=cache,
-            )
-            if issuer_path is None:
-                return RevocationResult(
-                    status=REVOCATION_UNAVAILABLE,
-                    details=[
-                        "the leaf certificate's issuer certificate could not be obtained",
-                        *issuer_details,
-                    ],
+        presence, der, note = staple
+        checks = {
+            "stapling": [
+                RevocationResult(
+                    status="ABSENT" if presence == "ABSENT" else REVOCATION_UNAVAILABLE,
+                    available={"PRESENT": True, "ABSENT": False}.get(presence),
+                    details=[note] if note else [],
                 )
+            ]
+        }
+        for key, extract in (("ocsp", self.extract_ocsp_uris), ("crl", self.extract_crl_uris)):
+            try:
+                uris = extract(leaf, timeout=timeout)
+            except (RuntimeError, OSError, ValueError) as exc:
+                checks[key] = [RevocationResult(status=REVOCATION_UNAVAILABLE, details=[str(exc)])]
+            else:
+                checks[key] = [
+                    RevocationResult(status=REVOCATION_UNAVAILABLE, available=True, uri=uri)
+                    for uri in uris
+                ] or [RevocationResult(status=REVOCATION_NOT_PROVIDED, available=False)]
 
-            observations: list[RevocationResult] = []
-            for index, uri in enumerate(crl_uris, start=1):
-                observation = self.check_crl(
-                    leaf_path,
-                    issuer_path,
-                    uri,
-                    temp_path / f"crl-{index}.pem",
-                    timeout=timeout,
-                    max_download_bytes=max_download_bytes,
-                    cache=cache,
-                )
-                observations.append(observation)
-                if observation.status in {REVOCATION_GOOD, REVOCATION_REVOKED}:
-                    break
+        pending = [
+            (key, i, item)
+            for key, group in checks.items()
+            for i, item in enumerate(group)
+            if item.available
+        ]
+        options = dict(timeout=timeout, max_download_bytes=max_download_bytes, cache=cache)
+        issuer_details = []
+        if blocked:
+            for _, _, item in pending:
+                item.status = "NOT_CHECKED"
+                item.details.append(blocked)
+        elif pending:
+            with tempfile.TemporaryDirectory(prefix="check-tls-revocation-") as directory:
+                folder = Path(directory)
+                leaf_path = folder / "leaf.pem"
+                leaf_path.write_text(leaf, encoding="ascii")
+                try:
+                    issuer, issuer_details = self.find_issuer_certificate(
+                        pem_chain, leaf_path, folder, **options
+                    )
+                except (RuntimeError, OSError, ValueError) as exc:
+                    issuer, issuer_details = None, [str(exc)]
+                for key, i, item in pending:
+                    if not issuer:
+                        item.details.extend(
+                            ["Could not obtain the issuing certificate", *issuer_details]
+                        )
+                        continue
+                    try:
+                        if key == "crl":
+                            result = check_crl(
+                                self,
+                                leaf_path,
+                                issuer,
+                                folder / f"crl-{i}.pem",
+                                item.uri,
+                                **options,
+                            )
+                        else:
+                            path = None
+                            if key == "stapling":
+                                if not der:
+                                    item.details.append("Missing OCSP response bytes")
+                                    continue
+                                path = folder / "staple.der"
+                                path.write_bytes(der)
+                            result = check_ocsp(
+                                self.executable,
+                                leaf_path,
+                                issuer,
+                                item.uri or "",
+                                timeout=timeout,
+                                response_path=path,
+                            )
+                    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                        item.details.append(f"Check failed: {exc}")
+                        continue
+                    result.available = True
+                    result.uri = item.uri
+                    checks[key][i] = result
 
-            if any(item.status == REVOCATION_REVOKED for item in observations):
-                combined = combine_revocation_results(observations)
-                combined.details = list(dict.fromkeys([*issuer_details, *combined.details]))
-                return combined
-
-            for uri in ocsp_uris:
-                observation = self.check_ocsp(
-                    leaf_path,
-                    issuer_path,
-                    uri,
-                    timeout=timeout,
-                )
-                observations.append(observation)
-                if observation.status in {
-                    REVOCATION_GOOD,
-                    REVOCATION_REVOKED,
-                    REVOCATION_UNKNOWN,
-                }:
-                    break
-
-            if not observations:
-                return RevocationResult(
-                    status=REVOCATION_UNAVAILABLE,
-                    details=["no supported revocation endpoint could be checked"],
-                )
-            combined = combine_revocation_results(observations)
-            combined.details = list(dict.fromkeys([*issuer_details, *combined.details]))
-            return combined
+        combined = combine_revocation_results([item for group in checks.values() for item in group])
+        combined.checks = checks
+        if blocked:
+            combined.status = REVOCATION_UNAVAILABLE
+        combined.details = list(
+            dict.fromkeys([*issuer_details, *combined.details, *([blocked] if blocked else [])])
+        )
+        return combined

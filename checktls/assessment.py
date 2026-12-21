@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from . import SCRIPT_VERSION
 from .evidence import add_issue, assess_address, baseline_report
 from .exchange import exchange_view, p256_overview
+from .legend import _revocation_tone
+from .revocation import label as revocation_label
 from .tables import baseline_result, detail_tables
 from .web import http2_result, web_overview
 
@@ -106,6 +108,8 @@ def endpoint_rows(services, records, results):
         key = service["protocol"], service["host"], service["port"]
         base = baseline.get(key)
         web = base.local.web if base else {}
+        rev = base.local.revocation if base else None
+        rev_label = revocation_label(rev.status) if rev else "–"
         outcome, tone = baseline_result(base)
         details = service["details"]
         items = [(d["address"], d) for d in details]
@@ -132,6 +136,9 @@ def endpoint_rows(services, records, results):
             }
             row.update(
                 number=number,
+                revocation=rev_label,
+                revocation_tone=_revocation_tone(rev_label),
+                revocation_checked=bool(rev and rev.status != "OFF"),
                 tls_baseline=outcome,
                 tls_baseline_tone=tone,
                 address=address,

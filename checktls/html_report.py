@@ -8,6 +8,7 @@ from .legend import (
     _legend,
     _pq_summary,
     _report_size,
+    _revocation_tone,
     _scope,
     _status_counts,
     _version,
@@ -55,16 +56,15 @@ table{margin:12px 0;width:100%;border-spacing:0;table-layout:fixed;overflow:hidd
 th,td{text-align:left;vertical-align:top;padding:13px 10px}
 thead th{background:#dfe9f6;font-size:13px;vertical-align:bottom}
 .overview col.number{width:3%}
-.overview col.host{width:11%}
-.overview col.service_type,.overview col.family_port{width:5%}
-.overview col.address{width:8%}
-.overview col.status{width:6.5%}
+.overview col.host{width:10%}
+.overview col.service_type,.overview col.family_port,.overview col.identity,.overview col.http2{width:5%}
+.overview col.address,.overview col.action{width:7%}
+.overview col.status{width:6%}
+.overview col.revocation{width:7.5%}
 .overview col.tls_baseline,.overview col.negotiated_protocol{width:5%}
-.overview col.auto_exchange{width:9%}
-.overview col.identity,.overview col.alpn{width:6%}
-.overview col.pq_works,.overview col.free_works,.overview col.http2{width:5%}
-.overview col.pq_auto,.overview col.free_auto{width:4%}
-.overview col.action{width:7.5%}
+.overview col.auto_exchange{width:8%}
+.overview col.alpn{width:5.5%}
+.overview col.pq_works,.overview col.free_works,.overview col.pq_auto,.overview col.free_auto{width:4%}
 .overview .label{flex-wrap:wrap;gap:2px 4px}
 .overview th[scope=colgroup]{background:#163969;color:white;padding:8px 6px}
 .overview th[scope=colgroup]+th{border-left:1px solid #99bbdd}
@@ -79,6 +79,15 @@ nav a:hover{background:#dfefff}
 .matrix thead th:first-child{width:4.5rem}
 .matrix td{white-space:pre-line}
 @media screen and (min-width:1301px) {
+.overview{table-layout:auto}
+.overview colgroup col[class]{width:auto}
+.overview th,.overview td[data-heading="Status"],.overview td[data-heading="Service"],
+.overview td[data-heading="Family:Port"] code,.overview td[data-heading="Revocation"] .label,
+.overview td[data-heading*=" · Works"] .label,.overview td[data-heading*=" · Auto"] .label,
+.overview td[data-heading="Web · ALPN"] .label,.overview td[data-heading="Auto · Server identity"] .label{overflow-wrap:normal}
+.overview td[data-heading="IP address"] code{display:inline-block;min-width:15ch;max-width:19ch}
+.overview td[data-heading="Host"]{min-width:13ch}
+.overview td[data-heading="Next step"]{min-width:11ch}
 table{overflow:visible}
 thead{position:sticky;top:0;z-index:1}
 thead tr:first-child th:first-child{border-top-left-radius:8px}
@@ -112,6 +121,7 @@ li+li{margin-top:5px}
 footer{padding-bottom:24px}
 @media screen and (min-width:1301px) and (max-width:1480px){
 .overview{font-size:13px}
+.overview thead th{font-size:12px}
 .overview .mark{width:17px;height:17px;font-size:13px}
 .overview th,.overview td{padding:12px 4px}
 }
@@ -225,6 +235,12 @@ def _html_links(report):
                     targets.setdefault((number, address, "action"), (j, k))
                 elif table.get("id") == "alpn" and address:
                     targets.setdefault((number, address, "http2"), (j, k))
+                elif table.get("id") == "revocation":
+                    # All IP rows share one certificate check. Link to the method
+                    # behind the verdict, even when the first row says Absent.
+                    result = row[table["headers"].index("Result")]
+                    targets.setdefault((number, "", "revocation"), (j, k))
+                    targets.setdefault((number, "", ("revocation", result)), (j, k))
     return first, targets
 
 
@@ -236,11 +252,13 @@ def _overview_link(row, targets, key):
     target = endpoint or service
     if key == "action" and endpoint and service:
         target = min(endpoint, service)
+    elif key == "revocation":
+        target = targets.get((number, "", ("revocation", row[key])), service)
     label = _html(row[key])
     if key == "host":
         label = f"<code>{label}</code>"
-    elif key == "http2":
-        label = _badge(row["http2_tone"], row[key])
+    elif key in ("http2", "revocation"):
+        label = _badge(row[key + "_tone"], row[key])
     if not target:
         return label
     j, k = target
@@ -280,6 +298,8 @@ def _overview_groups(report):
     checks = [("status", "Status")]
     if any(s["baseline"] for s in services):
         checks.append(("tls_baseline", "TLS baseline"))
+    if any(row.get("revocation_checked") for row in report["endpoints"]):
+        checks.append(("revocation", "Revocation"))
     yield "Checks", checks
     if any(s["details"] for s in services):
         yield (
@@ -301,7 +321,11 @@ def _overview_groups(report):
 def _overview_cell(row, key, targets):
     if key == "host":
         return _html_host(row, targets)
-    if key == "action" or (key == "http2" and row.get("web_checked")):
+    if (
+        key == "action"
+        or (key == "http2" and row.get("web_checked"))
+        or (key == "revocation" and row.get("revocation_checked"))
+    ):
         return _overview_link(row, targets, key)
     if key == "address":
         address = f"<code>{_html(row['address'])}</code>"
@@ -379,6 +403,8 @@ def _html_details(tables, first):
                             cell = _status_badge(status)
                     elif name == "HTTP/2" and value != "–":
                         cell = _badge(web_tone(value), value)
+                    elif name == "Revocation" or (name == "Result" and table["id"] == "revocation"):
+                        cell = _badge(_revocation_tone(value, method=name == "Result"), value)
                     yield f'<td data-heading="{_html(name)}">{cell}</td>'
                 yield "</tr>"
             yield "</tbody></table>"
